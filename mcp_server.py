@@ -10,6 +10,7 @@ It speaks MCP over stdio (newline-delimited JSON-RPC) and forwards each tool cal
 running app's control API through smctl. Standard library only, so it runs on any Python
 without installing the `mcp` package."""
 
+import os
 import sys
 import json
 
@@ -224,8 +225,14 @@ def call_tool(name, args):
 # --------------------------------------------------------------- JSON-RPC
 
 def _send(message):
-    sys.stdout.buffer.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
-    sys.stdout.buffer.flush()
+    # Claude Code can hang up before reading a reply (e.g. a startup probe that timed out). On
+    # Windows the write then fails with EINVAL rather than EPIPE, and the windowed exe would
+    # show that as an "Unhandled exception" popup, so just leave quietly instead.
+    try:
+        sys.stdout.buffer.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+    except (OSError, ValueError):
+        os._exit(0)
 
 
 def _handle(message):
