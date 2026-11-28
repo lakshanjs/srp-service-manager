@@ -18,6 +18,8 @@ from ui_manager import UIManager, apply_dark_titlebar
 from update import check_for_updates
 from control_api import ControlServer
 import claude_setup
+import config_manager
+from splash import Splash
 
 
 def enable_hidpi():
@@ -63,6 +65,15 @@ if __name__ == "__main__":
     # Draw point-sized fonts at the correct physical size for this DPI.
     root.tk.call("tk", "scaling", scale * 96 / 72.0)
 
+    # The window is built hidden, behind a splash that lights a lamp per step. Not when
+    # starting straight to the tray, where nothing should appear at all.
+    to_tray = config_manager.load_settings().get("start_minimized", False)
+    splash = None
+    if not to_tray:
+        root.withdraw()
+        splash = Splash(root, scale, steps=3)
+        splash.step("Reading your projects")
+
     # Service manager first: it loads the config the window size comes from.
     service_manager = ServiceManager()
     window_cfg = service_manager.settings.get("window", {})
@@ -83,6 +94,8 @@ if __name__ == "__main__":
     root.tk.call("configure_colors")
     root.unbind_class(root.winfo_class(), "<<ThemeChanged>>")
 
+    if splash:
+        splash.step("Building the window")
     ui_manager = UIManager(root, service_manager, ui_scale=scale)
     tray_manager = TrayManager(root, service_manager, ui_manager)
 
@@ -94,6 +107,8 @@ if __name__ == "__main__":
 
     # Let Claude Code (via mcp_server.py) and smctl.py drive this instance instead of
     # starting their own copies of the servers.
+    if splash:
+        splash.step("Connecting Claude Code")
     api_cfg = service_manager.settings.get("control_api", {})
     if api_cfg.get("enabled", True):
         control = ControlServer(root, service_manager, ui_manager)
@@ -104,12 +119,20 @@ if __name__ == "__main__":
 
     # Darken the title bar once the window exists
     apply_dark_titlebar(root)
+    if splash:
+        def reveal():
+            root.deiconify()
+            apply_dark_titlebar(root)
+            root.lift()
+            root.focus_force()
+        splash.finish(reveal)
 
     # Check for updates on startup (runs in the background; alerts on the main thread).
     # A failed check reports to the activity log rather than interrupting launch with a
     # dialog about GitHub being unreachable.
     if service_manager.settings.get("check_updates", True):
-        check_for_updates(root, service_manager.settings, log=ui_manager.home_log)
+        check_for_updates(root, service_manager.settings, log=ui_manager.home_log,
+                          on_update=ui_manager.show_update_dialog)
 
     # Keep the MCP server copy Claude Code runs in step with this build (only used when the
     # .exe is set to run as administrator; see claude_setup). A 38 MB copy, so off-thread.

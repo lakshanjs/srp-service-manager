@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import re
 
 CONFIG_FILE_NAME = "services.json"
 SETTINGS_FILE_NAME = "appsettings.json"
@@ -370,13 +371,71 @@ SERVICE_KINDS = ("process", "cron", "winservice", "logview", "task")
 # dropped, so switching a process to a URL poll can't leave a stale `command` behind (start
 # looks for `command` first). Keys no kind uses, e.g. added by hand, are always kept.
 KIND_FIELDS = {
-    "process": {"dir", "command", "log_file", "redis", "include_in_start_all", "autostart"},
-    "task": {"dir", "command", "section", "interactive"},
-    "cron": {"url", "interval", "include_in_start_all", "autostart"},
-    "winservice": {"service_name", "log_file", "redis", "include_in_start_all", "autostart"},
+    "process": {"dir", "command", "log_file", "redis", "include_in_start_all", "autostart",
+                "env", "port", "ready_pattern", "ready_timeout", "depends_on"},
+    "task": {"dir", "command", "section", "interactive", "env", "depends_on"},
+    "cron": {"url", "interval", "include_in_start_all", "autostart", "depends_on"},
+    "winservice": {"service_name", "log_file", "redis", "include_in_start_all", "autostart",
+                   "port", "ready_pattern", "ready_timeout", "depends_on"},
     "logview": {"log_file"},
 }
 SCHEMA_FIELDS = set().union(*KIND_FIELDS.values()) | {"app", "type"}
+
+# Bookkeeping on a temporary service or project: whose it is, and when it expires. Kept
+# only while the entry is temporary; never written to services.json (temporary entries
+# aren't saved at all).
+TEMP_META_KEYS = {"owner", "expires_at"}
+
+
+def _validate_temp_meta(clean, temporary):
+    for key in TEMP_META_KEYS:
+        if not temporary:
+            clean.pop(key, None)
+    owner = clean.get("owner")
+    if owner is not None and not (isinstance(owner, dict) and isinstance(owner.get("pid"), int)):
+        raise ValueError("'owner' must be {\"pid\": <process id>, \"name\": ...}.")
+    expires = clean.get("expires_at")
+    if expires is not None and (isinstance(expires, bool)
+                                or not isinstance(expires, (int, float))):
+        raise ValueError("'expires_at' must be a Unix time in seconds.")
+
+
+def _check_dependencies(name, deps, existing, original_name):
+    """depends_on must name services that can be started, and mustn't form a cycle."""
+    if not isinstance(deps, list) or not all(isinstance(d, str) and d for d in deps):
+        raise ValueError("'depends_on' must be a list of service names.")
+    deps = list(dict.fromkeys(d.strip() for d in deps))
+    graph = {n: list(i.get("depends_on") or []) for n, i in existing.items()
+             if n != original_name}
+    for d in deps:
+        if d == name:
+            raise ValueError("A service can't depend on itself.")
+        if d not in graph:
+            raise ValueError(f"'depends_on': no service named '{d}'.")
+        if service_kind(existing[d]) in ("task", "logview"):
+            raise ValueError(f"'depends_on': '{d}' is a {service_kind(existing[d])}, which "
+                             "can't be started and waited for.")
+    # Services that depended on the old name follow a rename.
+    if original_name and original_name != name:
+        graph = {n: [name if x == original_name else x for x in v] for n, v in graph.items()}
+    graph[name] = deps
+
+    state = {}
+
+    def visit(n, path):
+        if state.get(n) == 1:
+            cycle = path[path.index(n):] + [n]
+            raise ValueError("'depends_on' would make a cycle: " + " -> ".join(cycle))
+        if state.get(n) == 2:
+            return
+        state[n] = 1
+        for d in graph.get(n, []):
+            if d in graph:
+                visit(d, path + [n])
+        state[n] = 2
+
+    visit(name, [])
+    return deps
 
 
 def service_kind(info):
@@ -388,13 +447,16 @@ def service_kind(info):
     return "cron" if "url" in info else "process"
 
 
-def validate_service(name, info, existing, all_app_ids, original_name=None):
+def validate_service(name, info, existing, all_app_ids, original_name=None,
+                     temporary_app_ids=()):
     """Check a service definition and return (name, cleaned copy); raise ValueError saying
     what to fix. The service editor and the control API both go through this, so neither
     can write an entry the other would refuse.
 
     `existing` is the current services mapping; `original_name` is the entry being edited
-    (None when adding), so it doesn't count as a clash with itself."""
+    (None when adding), so it doesn't count as a clash with itself. A service in any of
+    `temporary_app_ids` is temporary itself, since it would be saved pointing at a project
+    that isn't."""
     name = (name or "").strip()
     if not name:
         raise ValueError("Give the service a name.")
@@ -419,10 +481,23 @@ def validate_service(name, info, existing, all_app_ids, original_name=None):
         raise ValueError(f"Unknown project(s): {', '.join(unknown)}. "
                          f"Known: {', '.join(all_app_ids)}.")
 
+    temporary = info.get("temporary", False)
+    if not isinstance(temporary, bool):
+        raise ValueError("'temporary' must be true or false.")
+    in_temporary = [a for a in apps if a in temporary_app_ids]
+    if in_temporary:
+        if "temporary" in info and not temporary:
+            raise ValueError(f"{', '.join(in_temporary)} is a temporary project, so a service "
+                             "in it has to be temporary too.")
+        temporary = True
+
     allowed = KIND_FIELDS[kind]
     clean = {k: v for k, v in info.items()
              if k not in SCHEMA_FIELDS or k in allowed}  # hand-added keys survive
     clean["app"] = apps[0] if len(apps) == 1 else apps
+    clean.pop("temporary", None)
+    if temporary:
+        clean["temporary"] = True
     if kind == "process":
         clean.pop("type", None)
     else:
@@ -481,6 +556,65 @@ def validate_service(name, info, existing, all_app_ids, original_name=None):
                 raise ValueError("The Redis port must be a whole number.")
             clean["redis"] = {**redis, "host": str(redis["host"]).strip(), "port": port}
 
+    if "env" in clean:
+        env = clean["env"]
+        if env in (None, {}):
+            clean.pop("env")
+        elif not isinstance(env, dict):
+            raise ValueError("'env' must be an object of variable name -> value.")
+        else:
+            fixed = {}
+            for key, value in env.items():
+                key = str(key).strip()
+                if not key or "=" in key:
+                    raise ValueError(f"'{key}' isn't a valid environment variable name.")
+                if value is not None and not isinstance(value, str):
+                    if isinstance(value, (dict, list)):
+                        raise ValueError(f"env '{key}' must be text (or null to unset it).")
+                    value = str(value).lower() if isinstance(value, bool) else str(value)
+                fixed[key] = value
+            clean["env"] = fixed
+
+    if "port" in clean:
+        port = clean["port"]
+        if port in (None, ""):
+            clean.pop("port")
+        else:
+            if isinstance(port, str) and port.strip().isdigit():
+                port = int(port)
+            if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+                raise ValueError("'port' must be a TCP port number (1-65535).")
+            clean["port"] = port
+
+    if "ready_pattern" in clean:
+        pattern = clean["ready_pattern"]
+        if pattern in (None, ""):
+            clean.pop("ready_pattern")
+        else:
+            if not isinstance(pattern, str):
+                raise ValueError("'ready_pattern' must be a regular expression (text).")
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise ValueError(f"'ready_pattern' isn't a valid regular expression: {e}")
+
+    if "ready_timeout" in clean:
+        timeout = clean["ready_timeout"]
+        if timeout in (None, ""):
+            clean.pop("ready_timeout")
+        elif (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+              or not 0 < timeout <= 600):
+            raise ValueError("'ready_timeout' must be a number of seconds up to 600.")
+
+    if "depends_on" in clean:
+        if clean["depends_on"] in (None, []):
+            clean.pop("depends_on")
+        else:
+            clean["depends_on"] = _check_dependencies(name, clean["depends_on"], existing,
+                                                      original_name)
+
+    _validate_temp_meta(clean, temporary)
+
     if kind in ("process", "cron", "winservice"):
         start_all = clean.get("include_in_start_all", False)
         # A shared service can carry a per-project object: {"srp": true, "neo": false}.
@@ -499,7 +633,90 @@ def validate_service(name, info, existing, all_app_ids, original_name=None):
 
 # Fields the app defines itself on a project. Every *other* scalar key on an app is a
 # ${token} its services can use, which is what makes this list worth naming in one place.
-APP_RESERVED_KEYS = {"id", "name", "short", "color", "build"}
+APP_RESERVED_KEYS = {"id", "name", "short", "color", "build", "temporary", "owner",
+                     "expires_at"}
+
+APP_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+APP_COLOR_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
+# Handed out in turn to projects added without a colour, skipping ones already on the rail.
+APP_COLORS = ("#4c9aff", "#3fb950", "#f78166", "#d29922", "#a371f7", "#db61a2", "#39c5cf")
+
+
+def validate_app(info, existing_ids, original_id=None, used_colors=()):
+    """Check a project definition and return a cleaned copy; raise ValueError saying what
+    to fix. Shared by the project editor and the control API.
+
+    `existing_ids` are the project ids already configured; `original_id` is the project
+    being edited (None when adding). An id can't change, since services refer to it."""
+    if not isinstance(info, dict):
+        raise ValueError("The project definition must be an object.")
+
+    app_id = str(info.get("id") or "").strip().lower()
+    if original_id is not None:
+        if app_id and app_id != original_id:
+            raise ValueError("A project's id can't be changed: every service refers to the "
+                             "project by it. Add a new project instead.")
+        app_id = original_id
+    else:
+        if not APP_ID_PATTERN.match(app_id):
+            raise ValueError("The id must be lower-case letters, digits, - or _, "
+                             "starting with a letter or digit.")
+        if app_id in existing_ids:
+            raise ValueError(f"A project with the id '{app_id}' already exists.")
+
+    name = info.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Give the project a name.")
+
+    colour = info.get("color")
+    if colour in (None, ""):
+        used = {str(c).lower() for c in used_colors}
+        colour = next((c for c in APP_COLORS if c not in used), APP_COLORS[0])
+    if not isinstance(colour, str) or not APP_COLOR_PATTERN.match(colour.strip()):
+        raise ValueError("The colour must be a hex value like #4c9aff.")
+
+    short = info.get("short") or ""
+    if not isinstance(short, str):
+        raise ValueError("'short' must be text (the 2-3 character monogram on the rail).")
+
+    temporary = info.get("temporary", False)
+    if not isinstance(temporary, bool):
+        raise ValueError("'temporary' must be true or false.")
+
+    clean = {"id": app_id, "name": name.strip(),
+             "short": (short.strip() or app_id[:3]).upper(), "color": colour.strip()}
+    if temporary:
+        clean["temporary"] = True
+        for key in TEMP_META_KEYS:
+            if info.get(key) is not None:
+                clean[key] = info[key]
+        _validate_temp_meta(clean, True)
+
+    # Every other key is a ${token} for the project's services. Strings are trimmed; anything
+    # else (a block added by hand) is kept as it is.
+    for key, value in info.items():
+        if key in APP_RESERVED_KEYS:
+            continue
+        key = str(key).strip()
+        if not key:
+            continue
+        if "${" in key or "}" in key:
+            raise ValueError(f"'{key}' can't be a token name.")
+        clean[key] = value.strip() if isinstance(value, str) else value
+
+    build = info.get("build")
+    if build not in (None, {}, False):
+        if not isinstance(build, dict):
+            raise ValueError("'build' must be an object with 'path', and optionally "
+                             "'label' and 'command'.")
+        path = build.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("Enter the project path for the build page, or drop 'build'.")
+        clean["build"] = {**build,
+                          "label": str(build.get("label") or "").strip() or "Build",
+                          "path": path.strip(),
+                          "command": str(build.get("command") or "").strip() or "npm run build"}
+    return clean
 
 # Tokens can point at other tokens (a service's ${python} is an app value that itself
 # contains ${envs}), so expansion repeats until nothing changes. The cap is what stops a

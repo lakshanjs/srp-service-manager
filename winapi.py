@@ -206,3 +206,91 @@ def list_processes(image=None):
         exe, cmdline = _image_and_cmdline(pid) if pid else ("", "")
         procs.append({"pid": pid, "ppid": ppid, "exe": exe, "cmdline": cmdline})
     return procs
+
+
+def process_tree():
+    """{pid: (ppid, image name)} for every process, from one snapshot."""
+    return {pid: (ppid, name) for pid, ppid, name in _snapshot()}
+
+
+STILL_ACTIVE = 259
+kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+
+
+def pid_alive(pid):
+    """True while a process with this pid is running."""
+    if not pid:
+        return False
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        # Access denied still means it exists; anything else (invalid pid) means it's gone.
+        return ctypes.get_last_error() == 5
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+# --------------------------------------------------------------------- ports
+
+iphlpapi = ctypes.WinDLL("iphlpapi")
+AF_INET, AF_INET6 = 2, 23
+TCP_TABLE_OWNER_PID_LISTENER = 3
+NO_ERROR = 0
+iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
+iphlpapi.GetExtendedTcpTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                                         wintypes.BOOL, wintypes.ULONG, ctypes.c_int,
+                                         wintypes.ULONG]
+
+
+class MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [("dwState", wintypes.DWORD), ("dwLocalAddr", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD), ("dwRemoteAddr", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD), ("dwOwningPid", wintypes.DWORD)]
+
+
+class MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [("ucLocalAddr", ctypes.c_ubyte * 16), ("dwLocalScopeId", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD), ("ucRemoteAddr", ctypes.c_ubyte * 16),
+                ("dwRemoteScopeId", wintypes.DWORD), ("dwRemotePort", wintypes.DWORD),
+                ("dwState", wintypes.DWORD), ("dwOwningPid", wintypes.DWORD)]
+
+
+def _listeners(family, row_type):
+    size = wintypes.DWORD(0)
+    iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family,
+                                 TCP_TABLE_OWNER_PID_LISTENER, 0)
+    for _ in range(3):  # the table can grow between the size query and the read
+        buf = ctypes.create_string_buffer(size.value + 4096)
+        size = wintypes.DWORD(len(buf))
+        if iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family,
+                                        TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR:
+            break
+    else:
+        return []
+    count = ctypes.c_uint32.from_buffer(buf).value
+    offset = ctypes.sizeof(wintypes.DWORD)
+    # Rows are aligned to their largest member (4 bytes), right after the count.
+    rows = (row_type * count).from_buffer(buf, offset)
+    out = []
+    for row in rows:
+        p = row.dwLocalPort & 0xFFFF
+        out.append((((p & 0xFF) << 8) | (p >> 8), row.dwOwningPid))
+    return out
+
+
+def listening_ports():
+    """[(port, pid)] for every listening TCP socket, IPv4 and IPv6."""
+    try:
+        return (_listeners(AF_INET, MIB_TCPROW_OWNER_PID)
+                + _listeners(AF_INET6, MIB_TCP6ROW_OWNER_PID))
+    except (OSError, ValueError):
+        return []
+
+
+def port_listeners(port):
+    """Pids listening on a TCP port (any address), without duplicates."""
+    return sorted({pid for p, pid in listening_ports() if p == int(port)})

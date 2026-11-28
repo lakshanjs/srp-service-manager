@@ -1,6 +1,5 @@
 import ctypes
 import json
-import math
 import os
 import re
 import subprocess
@@ -15,6 +14,9 @@ import config_manager
 import redis_lists      # tiny Redis/Memurai client for the Lists panel
 import update           # version string + the GitHub release check
 import claude_setup     # registering the MCP server with Claude Code
+import readiness        # waiting for a service to come up (dependencies)
+import winapi
+import icons           # Lucide icons, drawn with PIL
 from control_api import LogBuffer  # recent log lines, readable through the control API
 
 # Tk's canvas draws shapes with no antialiasing, which makes a small circle badge look
@@ -93,6 +95,23 @@ SHARED_RULE_COLOR = "#4a4d54"
 # The settings page hangs off the rail rather than any one app, so it gets a fixed page id
 # and a neutral (non app-coloured) active tile.
 SETTINGS_PAGE = "@settings"
+VAULT_PAGE = "@vault"
+HOME_PAGE = "@overview"
+# Pages that belong to the app rather than to one project: the sidebar lists the projects.
+AWAY_PAGES = (HOME_PAGE, VAULT_PAGE, SETTINGS_PAGE)
+APP_NAV_PREFIX = "@app:"
+VAULT_TILE_ACTIVE = "#2b3442"
+VAULT_ACCENT = "#8fb0d6"
+APP_ACCENT = VAULT_ACCENT    # steel blue: the app's own pages, as opposed to a project's
+# A lamp for something in progress (starting, waiting, a task running) breathes between
+# its colour and this dimmer one.
+PULSE_DIM = {"#e0a43a": "#7d5c22", "#46c37b": "#2a7549"}
+PULSE_MS = 450
+SPINNER_MS = 80
+CARD_ICONS = {"Path roots": "folder-tree", "Startup": "power", "Window": "app-window",
+              "Closing": "log-out", "Projects": "folders", "Services": "server",
+              "Configuration files": "file-braces", "Claude Code": "bot",
+              "Updates": "download", "About": "info"}
 SETTINGS_TILE_ACTIVE = "#4d4d55"
 
 # The service types the editor can create, as (key, label, description).
@@ -115,6 +134,51 @@ EDITOR_KEYS = {"app", "type", "dir", "command", "url", "interval", "service_name
                "log_file", "redis", "section", "interactive", "include_in_start_all",
                "autostart"}
 
+REAP_INTERVAL_MS = 10000  # how often expired / orphaned temporary entries are cleared
+
+
+class Spinner(ttk.Label):
+    """A small turning arc (Lucide loader-circle) shown while something is in progress.
+    It only animates while it's on; off, it's an empty space of the same size."""
+
+    FRAMES = 12
+
+    def __init__(self, parent, size, color=MUTED, **kw):
+        super().__init__(parent, **kw)
+        base = icons.render("loader-circle", size, color)
+        self.frames = [ImageTk.PhotoImage(base.rotate(-360 * i / self.FRAMES, Image.BICUBIC))
+                       for i in range(self.FRAMES)]
+        self.blank = ImageTk.PhotoImage(Image.new("RGBA", (size, size), (0, 0, 0, 0)))
+        self.configure(image=self.blank)
+        self.on = False
+        self.index = 0
+
+    def set(self, on):
+        if on == self.on:
+            return
+        self.on = on
+        if on:
+            self._turn()
+        else:
+            self.configure(image=self.blank)
+
+    def _turn(self):
+        if not self.on or not self.winfo_exists():
+            return
+        self.index = (self.index + 1) % self.FRAMES
+        self.configure(image=self.frames[self.index])
+        self.after(SPINNER_MS, self._turn)
+
+
+class StartChain:
+    """The progress of a dependency-ordered start (see UIManager.start_chain)."""
+
+    def __init__(self, plan):
+        self.plan = list(plan)
+        self.results = {}  # name -> {"action", "ready", ...}
+        self.done = threading.Event()
+
+
 # Fields on an app definition the project editor manages itself; every other scalar key is
 # offered as an editable ${token}.
 APP_RESERVED_KEYS = config_manager.APP_RESERVED_KEYS
@@ -136,25 +200,6 @@ def apply_dark_titlebar(window):
         )
     except Exception:
         pass
-
-
-def gear_points(cx, cy, r_out, r_in, teeth=8):
-    """Outline of a cog centred on (cx, cy), as a polygon point list.
-
-    Drawn geometrically rather than as a ⚙ glyph: the symbol fonts that carry it aren't
-    guaranteed to be installed, and the ones that are render it at a different weight to
-    everything else on the rail."""
-    points = []
-    step = 2 * math.pi / teeth
-    for i in range(teeth):
-        base = i * step
-        # Tooth (outer radius) then valley (inner radius); the gaps between the two pairs
-        # become the sloped flanks of each tooth.
-        for radius, offset in ((r_out, -step * 0.20), (r_out, step * 0.20),
-                               (r_in, step * 0.30), (r_in, step * 0.70)):
-            angle = base + offset
-            points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
-    return points
 
 
 def _close_colors(a, b, threshold=120):
@@ -249,6 +294,15 @@ class UIManager:
         self.rail_apps = None    # the app tiles' container, rebuilt when projects change
         self.rail_tiles = {}     # app id -> {"canvas", "indicator", "badge_items"}
         self.settings_tile = None
+        self.vault_tile = None
+        self.vault_page = None
+        self.home_tile = None
+        self.home_page = None
+        self.nav_mode = None         # "app" or "global": what the sidebar is listing
+        self._icon_cache = {}
+        self._pulse_dim = False      # which half of a busy lamp's breath we're in
+        self._pulse_job = None
+        self.update_spinner = None
         self.brand_label = None
         self.brand_sub = None
         self.nav_frame = None    # scrollable container that holds the nav rows/sections
@@ -378,13 +432,27 @@ class UIManager:
         self._build_settings_page(settings_page)
         self.pages[SETTINGS_PAGE] = settings_page
 
+        import vault_ui  # builds on this module, so imported once it's loaded
+        vault_page = tk.Frame(self.content, bg=PAGE_BG)
+        self.vault_page = vault_ui.VaultPage(self, vault_page)
+        self.pages[VAULT_PAGE] = vault_page
+
+        import home_ui
+        home_page = tk.Frame(self.content, bg=PAGE_BG)
+        self.home_page = home_ui.HomePage(self, home_page)
+        self.pages[HOME_PAGE] = home_page
+
+        # The last project stays selected (its dashboard is one click away on the rail),
+        # but the window opens on Home: every project at a glance.
         start_app = self.service_manager.settings.get("last_app")
         if start_app not in self.service_manager.app_by_id:
             start_app = self.apps[0]["id"] if self.apps else None
         self.switch_app(start_app)
+        self.show_home()
 
         self.root.bind_all("<Control-f>", self._focus_find)  # find in the open page's log
         self._refresh_status()   # begin polling running/stopped state
+        self.root.after(REAP_INTERVAL_MS, self._reap_temporary)
         self._start_log_tails()  # stream configured log files into their pages
         self.root.after(800, self.autostart_services)
 
@@ -401,10 +469,72 @@ class UIManager:
         # added above it, it stays pinned to the bottom of the rail.
         self._add_settings_tile(rail)
 
+        self._add_home_tile(rail)
         self.rail_apps = tk.Frame(rail, bg=RAIL_BG)
-        self.rail_apps.pack(side="top", fill="x", pady=(self._px(12), 0))
+        self.rail_apps.pack(side="top", fill="x", pady=(self._px(6), 0))
         for app in self.apps:
             self._add_rail_tile(self.rail_apps, app)
+
+    def _icon(self, name, size=15, color="#fafafa"):
+        """A Lucide icon as a Tk image with a transparent background (cached)."""
+        key = (name, size, color)
+        if key not in self._icon_cache:
+            self._icon_cache[key] = ImageTk.PhotoImage(icons.render(name, self._px(size), color))
+        return self._icon_cache[key]
+
+    def _dot(self, color, size=8):
+        key = ("@dot", size, color)
+        if key not in self._icon_cache:
+            big = self._px(size) * 4
+            img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+            ImageDraw.Draw(img).ellipse([0, 0, big - 1, big - 1], fill=color)
+            self._icon_cache[key] = ImageTk.PhotoImage(
+                img.resize((self._px(size), self._px(size)), Image.LANCZOS))
+        return self._icon_cache[key]
+
+    def _render_icon_tile(self, icon, size, active, hovered, active_fill, active_fg="#ffffff"):
+        """A rail tile holding a Lucide icon, drawn like the project tiles."""
+        ss = TILE_SUPERSAMPLE
+        big = size * ss
+        fill = active_fill if active else (RAIL_TILE_HOVER if hovered else RAIL_TILE_BG)
+        img = Image.new("RGB", (big, big), RAIL_BG)
+        ImageDraw.Draw(img).rounded_rectangle([0, 0, big - 1, big - 1],
+                                              radius=int(size * 0.24) * ss, fill=fill)
+        img = img.resize((size, size), Image.LANCZOS).convert("RGBA")
+        glyph = icons.render(icon, int(size * 0.52), active_fg if active else RAIL_TILE_FG)
+        offset = (size - glyph.width) // 2
+        img.alpha_composite(glyph, (offset, offset))
+        return ImageTk.PhotoImage(img.convert("RGB"))
+
+    def _add_home_tile(self, rail):
+        """Home, at the head of the rail: every project at a glance."""
+        size = self._px(42)
+        row = tk.Frame(rail, bg=RAIL_BG)
+        row.pack(side="top", fill="x", pady=(self._px(12), 0))
+        indicator = tk.Frame(row, bg=RAIL_BG, width=self._px(3), height=size)
+        indicator.pack(side="left", fill="y")
+        indicator.pack_propagate(False)
+        canvas = tk.Canvas(row, width=size, height=size, bg=RAIL_BG,
+                           highlightthickness=0, borderwidth=0, cursor="hand2")
+        canvas.pack(side="left", padx=(self._px(5), 0))
+        item = canvas.create_image(0, 0, anchor="nw")
+        self.home_tile = {"canvas": canvas, "item": item, "indicator": indicator,
+                          "size": size, "hovered": False, "key": None, "photo": None}
+
+        def hover(entering):
+            self.home_tile["hovered"] = entering
+            self._update_rail()
+        canvas.bind("<Button-1>", lambda e: self.show_home())
+        canvas.bind("<Enter>", lambda e: (hover(True), self._show_tooltip(e, "Home")))
+        canvas.bind("<Leave>", lambda e: (hover(False), self._hide_tooltip()))
+        # A hairline between Home and the projects below it.
+        tk.Frame(rail, bg="#2a2b2e", height=1).pack(side="top", fill="x", padx=self._px(16),
+                                                    pady=(self._px(10), 0))
+
+    def show_home(self):
+        if self.home_page is not None:
+            self.home_page.refresh()
+        self.show_page(HOME_PAGE)
 
     def _rebuild_app_rail(self):
         """Redraw the app tiles after a project is added, edited or removed."""
@@ -438,7 +568,8 @@ class UIManager:
         }
 
         canvas.bind("<Button-1>", lambda e, a=app_id: self.switch_app(a))
-        canvas.bind("<Enter>", lambda e, a=app_id, n=app.get("name", app_id): (
+        tip = app.get("name", app_id) + (" (temporary)" if app.get("temporary") else "")
+        canvas.bind("<Enter>", lambda e, a=app_id, n=tip: (
             self._rail_hover(a, True), self._show_tooltip(e, n)))
         canvas.bind("<Leave>", lambda e, a=app_id: (self._rail_hover(a, False), self._hide_tooltip()))
 
@@ -464,6 +595,37 @@ class UIManager:
         canvas.bind("<Button-1>", lambda e: self.show_settings())
         canvas.bind("<Enter>", lambda e: (self._settings_hover(True), self._show_tooltip(e, "Settings")))
         canvas.bind("<Leave>", lambda e: (self._settings_hover(False), self._hide_tooltip()))
+
+        self._add_vault_tile(rail)
+
+    def _add_vault_tile(self, rail):
+        """The vault, just above the gear: secrets for every project."""
+        size = self._px(42)
+        row = tk.Frame(rail, bg=RAIL_BG)
+        row.pack(side="bottom", fill="x", pady=(self._px(6), 0))
+        indicator = tk.Frame(row, bg=RAIL_BG, width=self._px(3), height=size)
+        indicator.pack(side="left", fill="y")
+        indicator.pack_propagate(False)
+        canvas = tk.Canvas(row, width=size, height=size, bg=RAIL_BG,
+                           highlightthickness=0, borderwidth=0, cursor="hand2")
+        canvas.pack(side="left", padx=(self._px(5), 0))
+        item = canvas.create_image(0, 0, anchor="nw")
+        self.vault_tile = {"canvas": canvas, "item": item, "indicator": indicator,
+                           "size": size, "hovered": False, "key": None, "photo": None}
+
+        def hover(entering):
+            self.vault_tile["hovered"] = entering
+            self._update_rail()
+        canvas.bind("<Button-1>", lambda e: self.show_vault())
+        canvas.bind("<Enter>", lambda e: (hover(True), self._show_tooltip(e, "Vault")))
+        canvas.bind("<Leave>", lambda e: (hover(False), self._hide_tooltip()))
+
+    def _render_vault_tile(self, size, active, hovered):
+        return self._render_icon_tile("vault", size, active, hovered, VAULT_TILE_ACTIVE,
+                                      VAULT_ACCENT)
+
+    def show_vault(self):
+        self.show_page(VAULT_PAGE)
 
     def _pil_font(self, px):
         """A bold UI font at `px`, falling back through what Windows is likely to have."""
@@ -520,22 +682,7 @@ class UIManager:
         return ImageTk.PhotoImage(img.resize((size, size), Image.LANCZOS))
 
     def _render_settings_tile(self, size, active, hovered):
-        """Draw the gear tile, supersampled like the app tiles so its teeth stay smooth."""
-        ss = TILE_SUPERSAMPLE
-        big = size * ss
-        fill = SETTINGS_TILE_ACTIVE if active else (RAIL_TILE_HOVER if hovered else RAIL_TILE_BG)
-        fg = "#ffffff" if active else RAIL_TILE_FG
-
-        img = Image.new("RGB", (big, big), RAIL_BG)
-        draw = ImageDraw.Draw(img)
-        draw.rounded_rectangle([0, 0, big - 1, big - 1], radius=int(size * 0.24) * ss, fill=fill)
-
-        centre = big / 2
-        draw.polygon(gear_points(centre, centre, big * 0.30, big * 0.225), fill=fg)
-        hub = big * 0.105  # punched back out in the tile colour, so the cog reads as a ring
-        draw.ellipse([centre - hub, centre - hub, centre + hub, centre + hub], fill=fill)
-
-        return ImageTk.PhotoImage(img.resize((size, size), Image.LANCZOS))
+        return self._render_icon_tile("settings", size, active, hovered, SETTINGS_TILE_ACTIVE)
 
     def _rail_hover(self, app_id, entering):
         self.rail_tiles[app_id]["hovered"] = entering
@@ -550,9 +697,22 @@ class UIManager:
         # With the settings page open no app is the one being viewed, so its tile drops back
         # to inactive rather than lighting a second indicator alongside the gear.
         settings_open = self.current_page == SETTINGS_PAGE
+        away = self.current_page in AWAY_PAGES  # no app is being viewed
+
+        tile = self.home_tile
+        if tile is not None:
+            home_open = self.current_page == HOME_PAGE
+            set_if_changed(tile["indicator"], bg=APP_ACCENT if home_open else RAIL_BG)
+            key = (home_open, tile["hovered"] and not home_open)
+            if key != tile["key"]:
+                photo = self._render_icon_tile("house", tile["size"], *key, VAULT_TILE_ACTIVE,
+                                               APP_ACCENT)
+                tile["canvas"].itemconfigure(tile["item"], image=photo)
+                tile["photo"] = photo
+                tile["key"] = key
 
         for app_id, t in self.rail_tiles.items():
-            active = app_id == self.current_app and not settings_open
+            active = app_id == self.current_app and not away
             set_if_changed(t["indicator"], bg=RAIL_INDICATOR if active else RAIL_BG)
 
             running = sum(1 for n in self.service_manager.services_for_app(app_id)
@@ -580,6 +740,17 @@ class UIManager:
                 tile["photo"] = photo
                 tile["key"] = key
 
+        tile = getattr(self, "vault_tile", None)
+        if tile is not None:
+            vault_open = self.current_page == VAULT_PAGE
+            set_if_changed(tile["indicator"], bg=VAULT_ACCENT if vault_open else RAIL_BG)
+            key = (vault_open, tile["hovered"] and not vault_open)
+            if key != tile["key"]:
+                photo = self._render_vault_tile(tile["size"], *key)
+                tile["canvas"].itemconfigure(tile["item"], image=photo)
+                tile["photo"] = photo
+                tile["key"] = key
+
     def _show_tooltip(self, event, text):
         self._hide_tooltip()
         tip = tk.Toplevel(self.root)
@@ -602,7 +773,6 @@ class UIManager:
         self.current_app = app_id
         app = self.service_manager.app_by_id[app_id]
 
-        self.brand_label.configure(text=app.get("name", app_id))
         self._build_nav_for_app(app_id)
 
         target = self.last_page_by_app.get(app_id, page_key("home", app_id))
@@ -703,13 +873,15 @@ class UIManager:
         self._build_app_pages()
         self._fill_settings_apps()
         self._refresh_settings_summary()
+        if self.vault_page is not None:
+            self.vault_page.refresh()
 
         # switch_app repaints the sidebar heading and nav from the (possibly renamed) app;
         # settings then comes back to the front if that's where the edit was made from.
-        was_settings = self.current_page == SETTINGS_PAGE
+        away = self.current_page if self.current_page in AWAY_PAGES else None
         self.switch_app(self.current_app)
-        if was_settings:
-            self.show_page(SETTINGS_PAGE)
+        if away:
+            self.show_page(away)
         if self.tray_manager is not None:
             self.tray_manager.refresh_menu()
 
@@ -736,10 +908,10 @@ class UIManager:
             self._add_service_page(name)
 
         self._sync_settings_widgets()
-        was_settings = self.current_page == SETTINGS_PAGE
+        away = self.current_page if self.current_page in AWAY_PAGES else None
         self.switch_app(self.current_app)
-        if was_settings:
-            self.show_page(SETTINGS_PAGE)
+        if away:
+            self.show_page(away)
         self._apply_status()
         if self.tray_manager is not None:
             self.tray_manager.refresh_menu()
@@ -789,11 +961,14 @@ class UIManager:
         sm = self.service_manager
         app = sm.app_by_id[app_id]
         names = sm.services_for_app(app_id)
+        self.nav_mode = "app"
+        self.brand_label.configure(text=app.get("name", app_id))
 
-        self._add_nav_item(page_key("home", app_id), "Dashboard", with_dot=False)
+        self._add_nav_item(page_key("home", app_id), "Dashboard", with_dot=False,
+                           icon="layout-dashboard")
         if app.get("build"):
             label = (app["build"].get("label") or "Build")
-            self._add_nav_item(page_key("build", app_id), label, with_dot=False)
+            self._add_nav_item(page_key("build", app_id), label, with_dot=False, icon="hammer")
 
         process_services = [n for n in names
                             if not sm.is_winservice(n) and not sm.is_logview(n) and not sm.is_task(n)]
@@ -821,7 +996,32 @@ class UIManager:
         if log_views:
             self._add_nav_section("Logs")
             for name in log_views:
-                self._add_nav_item(name, name, with_dot=False, shared=sm.is_shared(name))
+                self._add_nav_item(name, name, with_dot=False, shared=sm.is_shared(name),
+                                   icon="scroll-text")
+
+    def _build_nav_global(self):
+        """The sidebar on Home, Vault and Settings: the projects, and the app's own pages."""
+        for child in self.nav_frame.winfo_children():
+            child.destroy()
+        self.nav_items.clear()
+        self.status_dots.clear()
+        self.nav_mode = "global"
+        self.brand_label.configure(text="OnCodes")
+
+        self._add_nav_item(HOME_PAGE, "Home", with_dot=False, icon="house",
+                           command=self.show_home)
+        self._add_nav_section("Projects")
+        for app in self.apps:
+            self._add_nav_item(APP_NAV_PREFIX + app["id"], app.get("name", app["id"]),
+                               with_dot=False, dot=app.get("color", "#4c9aff"), count="",
+                               command=lambda a=app["id"]: self.switch_app(a))
+        self._add_nav_section("App")
+        self._add_nav_item(VAULT_PAGE, "Vault", with_dot=False, icon="vault",
+                           command=self.show_vault)
+        self._add_nav_item(SETTINGS_PAGE, "Settings", with_dot=False, icon="settings",
+                           command=self.show_settings)
+        self._update_nav_highlight(self.current_page)
+        self._update_summary()
 
     def _add_nav_section(self, title):
         """A dim divider label separating groups of nav items."""
@@ -836,8 +1036,15 @@ class UIManager:
             if self.service_manager.services[name].get("log_file"):
                 self.service_manager.start_log_tail(name, self.append_output)
 
-    def _add_nav_item(self, page_id, text, with_dot, shared=False):
-        """Add a clickable sidebar row: selection bar, status lamp, name, shared marker."""
+    def _add_nav_item(self, page_id, text, with_dot, shared=False, icon=None, dot=None,
+                      count=None, command=None):
+        """Add a clickable sidebar row: selection bar, status lamp, name, shared marker.
+
+        Rows without a run state can carry a Lucide `icon` (or a project's colour `dot`) in
+        the lamp's place; `count` adds a quiet figure on the right; `command` replaces
+        opening the page of the same id."""
+        if self.service_manager.is_temporary(page_id):
+            text += "  · temp"
         row = tk.Frame(self.nav_frame, bg=SIDEBAR_BG)
         row.pack(fill="x")
         # Lit in the project's colour on the page in view, so the sidebar says which
@@ -849,8 +1056,17 @@ class UIManager:
 
         # The lamp: a short bar in the state's colour (see _state). Rows without a run
         # state get the same-sized gap so every name lines up.
-        lamp = tk.Frame(inner, bg=SIDEBAR_BG, width=self._px(3), height=self._px(14))
-        lamp.pack(side="left", padx=(self._px(13), self._px(10)))
+        icon_images = None
+        if icon or dot:
+            # Same footprint as a lamp and its margins, so every name still lines up.
+            icon_images = ((self._icon(icon, 15, NAV_SECTION_FG), self._icon(icon, 15, "#ffffff"))
+                           if icon else (self._dot(dot), self._dot(dot)))
+            lamp = tk.Label(inner, image=icon_images[0], bg=SIDEBAR_BG, borderwidth=0)
+            pad = self._px(26) - icon_images[0].width()
+            lamp.pack(side="left", padx=(pad * 3 // 5, pad - pad * 3 // 5))
+        else:
+            lamp = tk.Frame(inner, bg=SIDEBAR_BG, width=self._px(3), height=self._px(14))
+            lamp.pack(side="left", padx=(self._px(13), self._px(10)))
         if with_dot:
             self.status_dots[page_id] = lamp
 
@@ -864,14 +1080,22 @@ class UIManager:
                             font=(SMALL_FONT, 8))
             mark.pack(side="right", padx=(0, self._px(12)))
             widgets.append(mark)
+        count_label = None
+        if count is not None:
+            count_label = tk.Label(inner, text=count, bg=SIDEBAR_BG, fg=SHARED_FG,
+                                   font=(SMALL_FONT, 8))
+            count_label.pack(side="right", padx=(0, self._px(12)))
+            widgets.append(count_label)
 
         # lamp_color None = unlit: the lamp takes the row's background, so it disappears
         # into a hovered or selected row instead of leaving a dark notch.
         self.nav_items[page_id] = {"widgets": widgets, "text": label, "bar": bar,
-                                   "lamp": lamp, "lamp_color": None}
+                                   "lamp": lamp, "lamp_color": None, "icons": icon_images,
+                                   "count": count_label}
 
+        open_it = command or (lambda p=page_id: self.show_page(p))
         for w in widgets + [lamp]:
-            w.bind("<Button-1>", lambda e, p=page_id: self.show_page(p))
+            w.bind("<Button-1>", lambda e: open_it())
             w.bind("<Enter>", lambda e, p=page_id: self._on_nav_hover(p, True))
             w.bind("<Leave>", lambda e, p=page_id: self._on_nav_hover(p, False))
             w.bind("<MouseWheel>", self._on_nav_mousewheel)
@@ -885,8 +1109,16 @@ class UIManager:
         self.current_page = page_id
         # Settings isn't one of the app's pages, so it isn't remembered as the place to
         # return to when the app is selected again.
-        if self.current_app and page_id != SETTINGS_PAGE:
+        if self.current_app and page_id not in AWAY_PAGES:
             self.last_page_by_app[self.current_app] = page_id
+        # The sidebar lists a project's services on its pages, and the projects elsewhere.
+        if page_id in AWAY_PAGES:
+            if self.nav_mode != "global":
+                self._build_nav_global()
+        elif self.nav_mode != "app" and self.current_app:
+            self._build_nav_for_app(self.current_app)
+        if page_id == HOME_PAGE and self.home_page is not None:
+            self.home_page.refresh()
         self._update_nav_highlight(page_id)
         self._update_rail()
 
@@ -923,11 +1155,13 @@ class UIManager:
         self._set_nav_bg(page_id, NAV_HOVER_BG if entering else SIDEBAR_BG)
 
     def _update_nav_highlight(self, active):
-        accent = self._app_color()
+        accent = APP_ACCENT if self.nav_mode == "global" else self._app_color()
         for page_id, item in self.nav_items.items():
             self._set_nav_bg(page_id, NAV_ACTIVE_BG if page_id == active else SIDEBAR_BG)
             item["text"].configure(fg="#ffffff" if page_id == active else NAV_FG)
             item["bar"].configure(bg=accent if page_id == active else SIDEBAR_BG)
+            if item.get("icons"):
+                item["lamp"].configure(image=item["icons"][1 if page_id == active else 0])
 
     def _app_color(self, app_id=None):
         """The project's own colour (from its definition), used to mark where you are."""
@@ -959,6 +1193,8 @@ class UIManager:
         sm = self.service_manager
         if sm.is_logview(name):
             return "", None
+        if name in sm.waiting_for_deps:
+            return "Waiting for dependencies", ATTENTION_COLOR
         if sm.is_task(name):
             if sm.task_running(name):
                 return "Running", RUNNING_COLOR
@@ -995,14 +1231,56 @@ class UIManager:
         up = f"  up {format_uptime(time.time() - started)}" if started else ""
         return f"pid {proc.pid}{up}"
 
+    def _busy(self, name):
+        """In progress rather than settled: starting, queued, changing state, or a task
+        that's running. These get a breathing lamp and a spinner."""
+        sm = self.service_manager
+        if name in sm.starting or name in sm.waiting_for_deps:
+            return True
+        if sm.is_winservice(name):
+            return sm.winservice_status.get(name) == "pending"
+        return sm.is_task(name) and sm.task_running(name)
+
+    def _lamp_for(self, name):
+        """The colour a service's lamp shows right now (None: unlit)."""
+        color = self._state(name)[1]
+        lamp = LAMP_OFF if color == STOPPED_COLOR else color
+        if self._pulse_dim and self._busy(name):
+            lamp = PULSE_DIM.get(lamp, lamp)
+        return lamp
+
+    def _pulse(self):
+        """Breathe the lamps of whatever is in progress; stops itself when nothing is."""
+        self._pulse_job = None
+        busy = [n for n in self.service_manager.services if self._busy(n)]
+        if not busy:
+            self._pulse_dim = False
+            return
+        self._pulse_dim = not self._pulse_dim
+        for name in busy:
+            lamp = self._lamp_for(name)
+            self._set_lamp(name, lamp)
+            for rows in self.dash_rows.values():
+                row = rows.get(name)
+                if row is not None:
+                    set_if_changed(row["lamp"], bg=lamp or LAMP_OFF)
+        if self.home_page is not None and self.current_page == HOME_PAGE:
+            self.home_page.update_lamps(busy)
+        self._pulse_job = self.root.after(PULSE_MS, self._pulse)
+
     def _apply_status(self):
         sm = self.service_manager
+        any_busy = False
         for name in sm.services:
             running = self._is_running(name)
             label, color = self._state(name)
             detail = self._detail(name)
+            busy = self._busy(name)
+            any_busy = any_busy or busy
 
             lamp = LAMP_OFF if color == STOPPED_COLOR else color
+            if busy and self._pulse_dim:
+                lamp = PULSE_DIM.get(lamp, lamp)
             self._set_lamp(name, lamp)  # only the current app's nav has lamps
 
             for rows in self.dash_rows.values():
@@ -1018,23 +1296,45 @@ class UIManager:
             if pill is not None:  # live state beside the service page's title
                 set_if_changed(pill, text=label, foreground=color or MUTED)
                 set_if_changed(tab["status_detail"], text=detail)
+            if tab.get("spinner") is not None:
+                tab["spinner"].set(busy)
             self._show_run_controls(tab, name, running)
 
+        if any_busy and self._pulse_job is None:
+            self._pulse_job = self.root.after(PULSE_MS, self._pulse)
         self._update_summary()
         self._update_rail()
+        if self.home_page is not None and self.current_page == HOME_PAGE:
+            self.home_page.refresh()
 
-    def _update_summary(self):
-        """The current app's running count, on its dashboard and under the sidebar title."""
-        if not self.current_app:
-            return
-        names = [n for n in self.service_manager.services_for_app(self.current_app)
-                 if not self._is_logview(n) and not self._is_task(n)]
+    def running_counts(self, app_id=None):
+        """(running, total, crashed) over one project's services, or every service."""
+        sm = self.service_manager
+        names = sm.services_for_app(app_id) if app_id else list(sm.services)
+        names = [n for n in names if not self._is_logview(n) and not self._is_task(n)]
         running = sum(1 for n in names if self._is_running(n))
         crashed = sum(1 for n in names if self._state(n)[1] == FAULT_COLOR)
-        text = f"{running} of {len(names)} running" + (f", {crashed} crashed" if crashed else "")
+        return running, len(names), crashed
+
+    def _update_summary(self):
+        """The current app's running count on its dashboard; under the sidebar title, that
+        or (on the app's own pages) the count across every project."""
+        if not self.current_app:
+            return
+        running, total, crashed = self.running_counts(self.current_app)
+        text = f"{running} of {total} running" + (f", {crashed} crashed" if crashed else "")
         label = self.summary_labels.get(self.current_app)
         if label is not None:
             set_if_changed(label, text=text)
+        if self.nav_mode == "global":
+            running, total, crashed = self.running_counts()
+            text = f"{running} of {total} running" + (f", {crashed} crashed" if crashed else "")
+            for app in self.apps:
+                item = self.nav_items.get(APP_NAV_PREFIX + app["id"])
+                if item and item.get("count") is not None:
+                    up, _total, down = self.running_counts(app["id"])
+                    set_if_changed(item["count"], text=str(up) if up else "",
+                                   fg=FAULT_COLOR if down else RUNNING_COLOR)
         if self.brand_sub is not None:
             set_if_changed(self.brand_sub, text=text)
 
@@ -1046,7 +1346,8 @@ class UIManager:
             show_if(controls.get("run_button"), not running)
             show_if(controls.get("cancel_button"), running)
             return
-        starting = name in self.service_manager.starting
+        starting = (name in self.service_manager.starting
+                    or name in self.service_manager.waiting_for_deps)
         show_if(controls.get("start_button"), not running and not starting)
         show_if(controls.get("stop_button"), running or starting)
         show_if(controls.get("restart_button"), running)
@@ -1062,10 +1363,23 @@ class UIManager:
 
     def _do_start(self, name):
         self._sync_winservice_name(name)
+        if self._deps_down(name):
+            return self.start_chain([name])
         self.service_manager.start_service(name, self.service_tabs, self.append_output, self.save_config)
         self.root.after(300, self._apply_status)  # reflect new state once the process is up
 
+    def _deps_down(self, name):
+        """Whether anything `name` depends on (directly or not) isn't running yet."""
+        sm = self.service_manager
+        return any(not sm.is_running(d) for d in sm.start_order([name]) if d != name)
+
     def _do_stop(self, name):
+        if name in self.service_manager.waiting_for_deps:
+            # Still queued behind its dependencies: Stop just takes it out of the queue.
+            self.service_manager.waiting_for_deps.discard(name)
+            self.append_output(name, "Start cancelled.")
+            self._apply_status()
+            return
         self._sync_winservice_name(name)
         # An explicit Stop on a service's own page is unconditional: no requesting_app, so
         # the shared-service guard doesn't apply. Bulk Stop All is the scoped one.
@@ -1074,8 +1388,174 @@ class UIManager:
 
     def _do_restart(self, name):
         self._sync_winservice_name(name)
+        if self._deps_down(name):
+            return self.start_chain([name], restart={name})
         self.service_manager.restart_service(name, self.service_tabs, self.append_output, self.save_config)
         self.root.after(300, self._apply_status)
+
+    # ------------------------------------------------------------ dependency chain
+
+    def _call_ui(self, fn, timeout=30):
+        """From a background thread: run fn on the Tk thread and wait for it."""
+        done, box = threading.Event(), {}
+
+        def run():
+            try:
+                box["value"] = fn()
+            except Exception as e:  # reported back to the waiting thread
+                box["error"] = e
+            finally:
+                done.set()
+        self.root.after(0, run)
+        done.wait(timeout)
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def start_chain(self, names, app_id=None, restart=(), check_all=False, label=None):
+        """Start `names` and whatever they depend on, dependencies first. A service waits
+        until each service it depends on is up (its `ready_pattern` / `port`, or simply
+        running) before it starts; if one doesn't come up, what depends on it is skipped.
+
+        Runs on a background thread. Returns a StartChain whose `done` is set at the end
+        and whose `results` says what happened to each service. `restart` names services to
+        restart rather than start when they're running; tasks among `names` are run once
+        their dependencies are up. `check_all` also waits for the services nothing depends
+        on (the API's `ready`)."""
+        sm = self.service_manager
+        plan = sm.start_order(names)
+        chain = StartChain(plan)
+        restart = set(restart)
+        def log(message, about=None):
+            # The activity log, not the service's own: a ready_pattern reads that, and must
+            # only ever see what the service printed.
+            target = app_id or (sm.apps_of(about)[0] if about and sm.apps_of(about) else None)
+            if target:
+                self.home_log(message, target)
+
+        queued = [n for n in plan if n in restart or n in names and sm.is_task(n)
+                  or not sm.is_running(n)]
+        sm.waiting_for_deps.update(queued)
+        self._apply_status()
+
+        def note(n, message):
+            log(f"  - {n}: {message}", n)
+
+        def await_up(d):
+            r = chain.results.get(d) or {}
+            if r.get("action") in ("started", "restarted") and r.get("ready") is None:
+                note(d, "waiting until it's up...")
+                r["ready"] = readiness.wait(sm, self.log_buffer, d, r["cursor"], r["spec"],
+                                            r["before"])
+                note(d, ("up: " if r["ready"]["ready"] else "didn't come up: ")
+                     + r["ready"]["reason"])
+                return r["ready"]["ready"]
+            if r.get("action") in ("skipped", "failed", "cancelled"):
+                return False
+            return sm.is_running(d)
+
+        def launch(n):
+            try:
+                spec = readiness.spec_for(sm, n)
+            except ValueError:
+                spec = readiness.spec_for(sm, n, {"pattern": "", "port": None})
+            before = readiness.holders_before(spec)
+            cursor = self.log_buffer.cursor()
+            if sm.is_task(n):
+                action = "ran"
+                self._call_ui(lambda: self._run_task_now(n))
+            elif n in restart and sm.is_running(n):
+                action = "restarted"
+                self._call_ui(lambda: sm.restart_service(n, self.service_tabs,
+                                                         self.append_output, self.save_config))
+            else:
+                action = "started"
+                self._call_ui(lambda: sm.start_service(n, self.service_tabs,
+                                                       self.append_output, self.save_config))
+            chain.results[n] = {"action": action, "cursor": cursor, "spec": spec,
+                                "before": before, "ready": None}
+            why = "" if n in names else " (needed by what's being started)"
+            word = {"started": "start", "restarted": "restart", "ran": "run"}[action]
+            log(f"  - {n}: {word} requested{why}", n)
+
+        def worker():
+            try:
+                for n in plan:
+                    if n not in queued:
+                        chain.results[n] = {"action": "already running", "ready": None}
+                        continue
+                    blocked = next((d for d in sm.dependencies(n) if not await_up(d)), None)
+                    if n not in sm.waiting_for_deps:
+                        chain.results[n] = {"action": "cancelled", "ready": None}
+                        continue
+                    sm.waiting_for_deps.discard(n)
+                    if blocked:
+                        chain.results[n] = {"action": "skipped", "ready": None,
+                                            "reason": f"'{blocked}' didn't come up"}
+                        note(n, f"not started: '{blocked}', which it depends on, didn't come up.")
+                        self.append_output(n, f"Not started: '{blocked}', which this depends "
+                                              "on, didn't come up.")
+                        continue
+                    try:
+                        launch(n)
+                    except Exception as e:
+                        chain.results[n] = {"action": "failed", "ready": None, "reason": str(e)}
+                        note(n, f"couldn't be started: {e}")
+                if check_all:
+                    for n in plan:
+                        await_up(n)
+            finally:
+                sm.waiting_for_deps.difference_update(plan)
+                if label:
+                    log(label)
+                chain.done.set()
+                self.root.after(0, self._apply_status)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return chain
+
+    # ------------------------------------------------------- temporary entries
+
+    def _reap_temporary(self):
+        """Remove temporary services and projects whose time is up: their `expires_at` has
+        passed, or the process that owns them (a Claude Code session's MCP server) is gone."""
+        try:
+            self.reap_temporary()
+        finally:
+            self.root.after(REAP_INTERVAL_MS, self._reap_temporary)
+
+    def reap_temporary(self, owner_pid=None):
+        """Remove expired or orphaned temporary entries, or with owner_pid, every one that
+        process owns. Returns {"services": [...], "projects": [...]} removed."""
+        sm = self.service_manager
+        now = time.time()
+
+        def why(info):
+            owner = info.get("owner") if isinstance(info.get("owner"), dict) else None
+            if owner_pid is not None:
+                return "released by its session" if owner and owner.get("pid") == owner_pid else None
+            if info.get("expires_at") and now >= info["expires_at"]:
+                return "its time ran out"
+            if owner and not winapi.pid_alive(owner.get("pid")):
+                return f"the {owner.get('name') or 'session'} that made it has ended"
+            return None
+
+        removed = {"services": [], "projects": []}
+        for app in [a for a in sm.apps if a.get("temporary")]:
+            reason = why(app)
+            if reason:
+                gone, _ = self.remove_temporary_app(app["id"])
+                removed["projects"].append(app["id"])
+                removed["services"].extend(gone)
+                self.home_log(f"  ({reason})")
+        for name in [n for n, i in sm.services.items() if i.get("temporary")]:
+            info = sm.services.get(name)
+            reason = info and why(info)
+            if reason:
+                self.remove_service_now(name)
+                removed["services"].append(name)
+                self.home_log(f"  ({reason})")
+        return removed
 
     # ------------------------------------------------------------------ logs
 
@@ -1342,7 +1822,12 @@ class UIManager:
         card = ttk.Frame(parent, style="Card.TFrame", padding=self._px(16))
         card.pack(fill='x', pady=(0, self._px(14)))
         if title:
-            ttk.Label(card, text=title, style="Section.TLabel").pack(anchor='w', pady=(0, self._px(10)))
+            head = ttk.Frame(card, style="Card.TFrame")
+            head.pack(anchor='w', pady=(0, self._px(10)))
+            if title in CARD_ICONS:
+                ttk.Label(head, image=self._icon(CARD_ICONS[title], 15, MUTED)).pack(
+                    side='left', padx=(0, self._px(8)))
+            ttk.Label(head, text=title, style="Section.TLabel").pack(side='left')
         return card
 
     # ------------------------------------------------------------ dashboard
@@ -1389,11 +1874,14 @@ class UIManager:
 
         bulk = ttk.Frame(header)
         bulk.pack(side='right', anchor='s')
-        ttk.Button(bulk, text="Start all", style="Accent.TButton",
+        ttk.Button(bulk, text="Start all", style="Accent.TButton", compound="left",
+                   image=self._icon("play", 14, "#000000"),
                    command=lambda: self.start_all(app_id)).pack(side=tk.LEFT, padx=(0, self._px(8)))
-        ttk.Button(bulk, text="Restart all",
+        ttk.Button(bulk, text="Restart all", compound="left", image=self._icon("rotate-cw", 14),
                    command=lambda: self.restart_all(app_id)).pack(side=tk.LEFT, padx=(0, self._px(8)))
-        stop_all = ttk.Button(bulk, text="Stop all", command=lambda: self.stop_all(app_id))
+        stop_all = ttk.Button(bulk, text="Stop all", compound="left",
+                              image=self._icon("square", 13),
+                              command=lambda: self.stop_all(app_id))
         stop_all.pack(side=tk.LEFT)
         self._tooltip_on(stop_all, "Shared services stay up while another project still uses them.")
         self._page_rule(container, self._app_color(app_id))
@@ -1403,8 +1891,10 @@ class UIManager:
         services.pack(fill='x', pady=(0, self._px(16)))
         head = ttk.Frame(services)
         head.pack(fill='x', pady=(0, self._px(8)))
+        ttk.Label(head, image=self._icon("server", 15, MUTED)).pack(side='left',
+                                                                     padx=(0, self._px(8)))
         ttk.Label(head, text="Services", style="Section.TLabel").pack(side='left')
-        ttk.Button(head, text="Add service",
+        ttk.Button(head, text="Add service", compound="left", image=self._icon("plus", 14),
                    command=lambda: self.add_service_dialog(app_id)).pack(side='right')
         self._build_services_table(services, app_id)
 
@@ -1413,6 +1903,8 @@ class UIManager:
         act.pack(fill='both', expand=True)
         act_head = ttk.Frame(act)
         act_head.pack(fill='x', pady=(0, self._px(8)))
+        ttk.Label(act_head, image=self._icon("activity", 15, MUTED)).pack(
+            side='left', padx=(0, self._px(8)))
         ttk.Label(act_head, text="Activity", style="Section.TLabel").pack(side='left')
         ttk.Button(act_head, text="Clear",
                    command=lambda: self._clear_home_log(app_id)).pack(side='right')
@@ -1541,6 +2033,11 @@ class UIManager:
                  and not self._is_logview(n) and not self._is_task(n)]
         if not autos:
             return
+        if any(sm.dependencies(n) for n in autos):
+            self.home_log("Auto-starting services on launch (dependencies first)...")
+            autos = [n for n in autos if not (self._is_winservice(n) and sm.is_winservice_running(n))]
+            return self.start_chain(autos, app_id=self.current_app,
+                                    label="Auto-start complete.\n")
         self.home_log("Auto-starting services on launch...")
         for name in autos:
             # A Windows service that's already running needs no action (and starting it
@@ -1651,8 +2148,11 @@ class UIManager:
         header.pack(fill='x')
         ttk.Label(header, text=service_name, style="Header.TLabel").pack(side='left', anchor='w')
         if not is_logview:  # log-only pages have no run state
+            spinner = Spinner(header, self._px(14))
+            spinner.pack(side='left', padx=(self._px(14), 0), pady=(self._px(5), 0))
+            controls["spinner"] = spinner
             status_pill = ttk.Label(header, text="", style="State.TLabel")
-            status_pill.pack(side='left', padx=(self._px(16), 0), pady=(self._px(4), 0))
+            status_pill.pack(side='left', padx=(self._px(6), 0), pady=(self._px(4), 0))
             status_detail = ttk.Label(header, text="", style="FaintMono.TLabel")
             status_detail.pack(side='left', padx=(self._px(10), 0), pady=(self._px(5), 0))
             controls.update({"status_pill": status_pill, "status_detail": status_detail})
@@ -1666,20 +2166,25 @@ class UIManager:
         run = ttk.Frame(header)
         run.pack(side='right')
         if is_task:
-            run_button = ttk.Button(run, text="Run", style="Accent.TButton", width=8,
+            run_button = ttk.Button(run, text="Run", style="Accent.TButton", width=6,
+                                    compound="left", image=self._icon("play", 14, "#000000"),
                                     command=lambda: self._do_run_task(service_name))
-            cancel_button = ttk.Button(run, text="Cancel", width=8,
+            cancel_button = ttk.Button(run, text="Cancel", width=6, compound="left",
+                                       image=self._icon("square", 13),
                                        command=lambda: self.service_manager.stop_task(
                                            service_name, self.append_output))
             run_button.grid(row=0, column=0)
             cancel_button.grid(row=0, column=1)
             controls.update({"run_button": run_button, "cancel_button": cancel_button})
         elif not is_logview:
-            start_button = ttk.Button(run, text="Start", style="Accent.TButton", width=8,
+            start_button = ttk.Button(run, text="Start", style="Accent.TButton", width=6,
+                                      compound="left", image=self._icon("play", 14, "#000000"),
                                       command=lambda: self._do_start(service_name))
-            stop_button = ttk.Button(run, text="Stop", width=8,
+            stop_button = ttk.Button(run, text="Stop", width=6, compound="left",
+                                     image=self._icon("square", 13),
                                      command=lambda: self._do_stop(service_name))
-            restart_button = ttk.Button(run, text="Restart", width=8,
+            restart_button = ttk.Button(run, text="Restart", width=7, compound="left",
+                                        image=self._icon("rotate-cw", 14),
                                         command=lambda: self._do_restart(service_name))
             start_button.grid(row=0, column=0)
             stop_button.grid(row=0, column=1)
@@ -1716,6 +2221,8 @@ class UIManager:
         out_card.pack(fill='both', expand=True)
         out_head = ttk.Frame(out_card)
         out_head.pack(fill='x', pady=(0, self._px(8)))
+        ttk.Label(out_head, image=self._icon("square-terminal", 15, MUTED)).pack(
+            side='left', padx=(0, self._px(8)))
         ttk.Label(out_head, text="Output", style="Section.TLabel").pack(side='left')
         output_area = self._make_log(out_card, height=16)
         self._add_log_tools(out_head, output_area, service_name,
@@ -1764,8 +2271,9 @@ class UIManager:
         if name in self.service_manager.services:
             ServiceDialog(self, name=name)
 
-    def commit_service(self, old_name, new_name, info):
-        """Apply the editor's result: create or replace the entry, then rebuild its page."""
+    def commit_service(self, old_name, new_name, info, show=True):
+        """Apply the editor's result: create or replace the entry, then rebuild its page.
+        show=False keeps whatever page is in view (e.g. a command run in the background)."""
         sm = self.service_manager
         # Everything this app tracks about a running service is keyed by its name, so a
         # rename can't carry the process with it — say so rather than letting it look like
@@ -1779,9 +2287,10 @@ class UIManager:
             self._drop_service_page(old_name)
             sm.update_service(old_name, new_name, info)
         self._add_service_page(new_name)
-        self._after_services_changed(show=new_name)
+        self._after_services_changed(show=new_name if show else None)
 
-        self.home_log(f"{'Updated' if old_name else 'Added'} service '{new_name}'.")
+        temp = " (temporary)" if info.get("temporary") else ""
+        self.home_log(f"{'Updated' if old_name else 'Added'} service '{new_name}'{temp}.")
         if stopped_by_rename:
             self.home_log(f"  - '{old_name}' was stopped as part of the rename.")
 
@@ -1814,7 +2323,8 @@ class UIManager:
         """Remove a service without asking (the caller has confirmed)."""
         self._drop_service_page(name)
         self.service_manager.remove_service(name)
-        self._after_services_changed(show=page_key("home", self.current_app))
+        # The page in view stays, unless it was this service's (then it's the dashboard).
+        self._after_services_changed()
         self.home_log(f"Removed service '{name}'.")
 
     def ask_to_remove(self, name, requester, on_answer):
@@ -1900,7 +2410,13 @@ class UIManager:
             self._do_start(name)
 
     def _do_run_task(self, name):
-        """Persist any edits on the task's page, then run it once."""
+        """Persist any edits on the task's page, then run it once (after starting anything
+        it depends on)."""
+        if self._deps_down(name):
+            return self.start_chain([name])
+        return self._run_task_now(name)
+
+    def _run_task_now(self, name):
         tab = self.service_tabs.get(name, {})
         info = self.service_manager.services[name]
         if tab.get("dir_entry") is not None:
@@ -2301,7 +2817,8 @@ class UIManager:
         self.settings_apps_box.pack(fill='x')
         self._fill_settings_apps()
 
-        ttk.Button(card, text="Add Project", command=self.add_app_dialog).pack(
+        ttk.Button(card, text="Add project", compound="left", image=self._icon("plus", 14),
+                   command=self.add_app_dialog).pack(
             anchor='w', pady=(self._px(12), 0))
 
     def _fill_settings_apps(self):
@@ -2346,32 +2863,108 @@ class UIManager:
         else:
             self.service_manager.update_app(app_id, app)
         self._after_apps_changed()
+        temp = " (temporary)" if app.get("temporary") else ""
+        self.home_log(f"{'Updated' if app_id else 'Added'} project '{app['name']}'{temp}.",
+                      app["id"])
 
     def remove_app(self, app_id):
         sm = self.service_manager
-        if len(sm.apps) <= 1:
-            messagebox.showerror("Remove project",
-                                 "There has to be at least one project.", parent=self.root)
+        name = sm.app_by_id[app_id].get("name", app_id)
+        if sm.app_is_temporary(app_id):
+            used = sm.services_using_app(app_id)
+            extra = (f"\n\nIts {len(used)} service(s) go with it, and are stopped first."
+                     if used else "")
+            if messagebox.askyesno("Remove project",
+                                   f"Remove the temporary project '{name}'?{extra}",
+                                   parent=self.root):
+                self.remove_temporary_app(app_id)
             return
 
+        problem = self.app_removal_problem(app_id)
+        if problem:
+            messagebox.showerror("Remove project", problem, parent=self.root)
+            return
+        secrets = [e["name"] for e in sm.vault.entries if e["scope"] == app_id]
+        extra = (f"\n\nIts {len(secrets)} secret(s) in the vault are deleted with it: "
+                 f"{', '.join(secrets)}." if secrets else "")
+        if not messagebox.askyesno("Remove project", f"Remove '{name}' from the rail?{extra}",
+                                   parent=self.root):
+            return
+        self.remove_app_now(app_id)
+
+    def app_removal_problem(self, app_id):
+        """Why a (permanent) project can't be removed as things stand, or None."""
+        sm = self.service_manager
+        if sm.permanent_app_ids() == [app_id]:
+            return "There has to be at least one project."
         used = sm.services_using_app(app_id)
         if used:
             listing = "\n".join(f"  • {n}" for n in used[:12])
             if len(used) > 12:
                 listing += f"\n  … and {len(used) - 12} more"
-            messagebox.showerror(
-                "Remove project",
-                f"{len(used)} service(s) still belong to this project:\n\n{listing}\n\n"
-                "Remove them, or reassign them to another project, first.",
-                parent=self.root)
-            return
+            return (f"{len(used)} service(s) still belong to this project:\n\n{listing}\n\n"
+                    "Remove them, or reassign them to another project, first.")
+        return None
 
+    def remove_app_now(self, app_id):
+        """Remove a project without asking (the caller has confirmed it has no services)."""
+        sm = self.service_manager
         name = sm.app_by_id[app_id].get("name", app_id)
-        if not messagebox.askyesno("Remove project", f"Remove '{name}' from the rail?",
-                                   parent=self.root):
-            return
         sm.remove_app(app_id)
         self._after_apps_changed()
+        self.home_log(f"Removed project '{name}'.")
+
+    def remove_temporary_app(self, app_id):
+        """Remove a temporary project and the services in it. A service it shares with
+        another project only loses this one. Returns (removed, kept) service names."""
+        sm = self.service_manager
+        removed, kept = [], []
+        for name in sm.services_using_app(app_id):
+            info = sm.services[name]
+            refs = info.get("app") if isinstance(info.get("app"), list) else [info.get("app")]
+            others = [a for a in refs if a != app_id]
+            self._drop_service_page(name)
+            if not others:
+                sm.remove_service(name)
+                removed.append(name)
+                continue
+            info = dict(info, app=others[0] if len(others) == 1 else others)
+            if isinstance(info.get("include_in_start_all"), dict):
+                info["include_in_start_all"] = {
+                    a: v for a, v in info["include_in_start_all"].items() if a != app_id}
+            sm.update_service(name, name, info)
+            self._add_service_page(name)
+            kept.append(name)
+
+        name = sm.app_by_id[app_id].get("name", app_id)
+        sm.remove_app(app_id)
+        self._after_apps_changed()
+        self._after_services_changed()
+        self.home_log(f"Removed temporary project '{name}'"
+                      + (f" and {len(removed)} service(s)." if removed else "."))
+        return removed, kept
+
+    def ask_user(self, title, question, detail, confirm, cancel, on_answer):
+        """A yes/no for something outside the window asked for (the control API)."""
+        if self.tray_manager is not None and not self.root.winfo_viewable():
+            self.tray_manager.restore_window()
+        self.root.deiconify()
+        self.root.lift()
+        return ConfirmDialog(self, title, question, detail, confirm=confirm,
+                             on_answer=on_answer, cancel=cancel)
+
+    def ask_to_remove_app(self, app_id, requester, on_answer):
+        """Like ask_to_remove, for a project."""
+        if self.tray_manager is not None and not self.root.winfo_viewable():
+            self.tray_manager.restore_window()
+        self.root.deiconify()
+        self.root.lift()
+        name = self.service_manager.app_by_id[app_id].get("name", app_id)
+        return ConfirmDialog(
+            self, "Remove project",
+            f"{requester} wants to remove the project '{name}' ({app_id}).",
+            "It has no services left. Its rail tile and dashboard go away.",
+            confirm="Remove", on_answer=on_answer)
 
     # ------------------------------------------------------- settings: services
 
@@ -2794,9 +3387,12 @@ class UIManager:
         ttk.Button(row, text="Check for updates now",
                    command=self._check_updates_now).pack(side='left')
 
-        self.update_status = ttk.Label(card, text="", style="Subtitle.TLabel",
-                                       wraplength=self._px(640), justify='left')
-        self.update_status.pack(anchor='w', pady=(self._px(10), 0))
+        status = ttk.Frame(card, style="Card.TFrame")
+        status.pack(anchor='w', pady=(self._px(10), 0))
+        self.update_spinner = Spinner(status, self._px(14))
+        self.update_status = ttk.Label(status, text="", style="Subtitle.TLabel",
+                                       wraplength=self._px(600), justify='left')
+        self.update_status.pack(side='left')
 
     def _build_settings_about(self, container):
         card = self._card(container, "About")
@@ -2820,7 +3416,9 @@ class UIManager:
 
     def _check_updates_now(self):
         """Unlike the launch check, this one reports every outcome, failures included."""
-        self._set_update_status("Checking…")
+        self._set_update_status("Checking for a new release")
+        self.update_spinner.pack(side='left', padx=(0, self._px(8)), before=self.update_status)
+        self.update_spinner.set(True)
 
         def work():
             # Check what's in the boxes, not what was last saved — otherwise correcting a
@@ -2832,10 +3430,16 @@ class UIManager:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def show_update_dialog(self, result):
+        """A newer release: what's new, and a way to the download page."""
+        UpdateDialog(self, result)
+
     def _show_update_result(self, result):
+        self.update_spinner.set(False)
+        self.update_spinner.pack_forget()
         if result.has_update:
             self._set_update_status(f"v{result.version} is available.", ATTENTION_COLOR)
-            update.show_update_alert(result.version, result.notes, result.url)
+            self.show_update_dialog(result)
             return
 
         if result.status == "current":
@@ -2872,6 +3476,7 @@ class UIManager:
     def append_output(self, service_name, text):
         # Output arrives on background threads; Tkinter is not thread-safe, so queue it and
         # let the main thread draw whatever has piled up every LOG_FLUSH_MS.
+        text = self.service_manager.vault.mask(text)  # a secret printed is shown masked
         self.log_buffer.append(service_name, text)
         self.pending_output.append((service_name, text))  # deque.append is thread-safe
         if not self.output_flush_scheduled:
@@ -2897,6 +3502,7 @@ class UIManager:
     def home_log(self, message, app_id=None):
         # Mirror bulk-action progress to the app's activity log (main-thread safe).
         app_id = app_id or self.current_app
+        message = self.service_manager.vault.mask(message)
         self.log_buffer.append(f"activity:{app_id}", message)
         if self.home_logs.get(app_id) is not None:
             self.root.after(0, self._home_log, app_id, message)
@@ -2912,12 +3518,24 @@ class UIManager:
         return [n for n in sm.services_for_app(app_id)
                 if not self._is_logview(n) and not self._is_task(n)]
 
-    def start_all(self, app_id=None):
+    def start_all(self, app_id=None, check_all=False):
         """Start the services this app has selected for 'Start All'."""
         app_id = app_id or self.current_app
         sm = self.service_manager
         name = sm.app_by_id[app_id].get("name", app_id)
         self.home_log(f"Starting selected {name} services...", app_id)
+        selected = [n for n in self._bulk_targets(app_id) if sm.includes_in_start_all(n, app_id)]
+        if any(sm.dependencies(n) for n in selected):
+            # Dependencies first, each waited for before what needs it starts.
+            needed = set(sm.start_order(selected))
+            for n in self._bulk_targets(app_id):
+                if n not in needed:
+                    self.home_log(f"  - {n}: skipped (not in Start All)", app_id)
+            targets = [n for n in selected
+                       if not (self._is_winservice(n) and sm.is_winservice_running(n))]
+            return self.start_chain(targets, app_id=app_id, check_all=check_all,
+                                    label=f"Start All complete ({len(targets)} service(s), "
+                                          "plus dependencies).\n")
         started = 0
         for service_name in self._bulk_targets(app_id):
             if not sm.includes_in_start_all(service_name, app_id):
@@ -2956,12 +3574,17 @@ class UIManager:
         self.home_log(f"{name} services stopped.\n", app_id)
         self._apply_status()
 
-    def restart_all(self, app_id=None):
+    def restart_all(self, app_id=None, check_all=False):
         """Restart the services selected for 'Start All' (so excluded ones aren't started)."""
         app_id = app_id or self.current_app
         sm = self.service_manager
         name = sm.app_by_id[app_id].get("name", app_id)
         self.home_log(f"Restarting selected {name} services...", app_id)
+        selected = [n for n in self._bulk_targets(app_id) if sm.includes_in_start_all(n, app_id)]
+        if any(sm.dependencies(n) for n in selected):
+            return self.start_chain(selected, app_id=app_id, restart=set(selected),
+                                    check_all=check_all,
+                                    label=f"Restart All complete ({len(selected)} service(s)).\n")
         count = 0
         for service_name in self._bulk_targets(app_id):
             if not sm.includes_in_start_all(service_name, app_id):
@@ -3020,6 +3643,105 @@ class ModalDialog(tk.Toplevel):
         self.focus_force()
 
 
+class UpdateDialog(ModalDialog):
+    """A new release is out: the version, its notes in a box of fixed height (they can run
+    to pages), and a working link to the download page."""
+
+    NOTES_LINES = 14
+
+    def __init__(self, ui, result):
+        super().__init__(ui, "Update available")
+        self.url = result.url or update.releases_page(ui.service_manager.settings)
+        p = self._p
+        # Started minimised to the tray, the main window is hidden, and a dialog tied to
+        # it would be hidden too: stand alone (and on top) instead.
+        hidden_parent = not ui.root.winfo_viewable()
+        if hidden_parent:
+            self.wm_transient("")
+            self.attributes("-topmost", True)
+
+        body = ttk.Frame(self, padding=(p(24), p(20)))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Version {result.version} is ready",
+                  style="Header.TLabel").pack(anchor="w")
+        ttk.Label(body, text=f"You have version {update.CURRENT_VERSION}.",
+                  style="Subtitle.TLabel").pack(anchor="w", pady=(p(2), p(16)))
+
+        notes = (result.notes or "").strip()
+        if notes:
+            if not notes.startswith("#"):  # notes that open with a heading title themselves
+                ttk.Label(body, text="What's new", style="Section.TLabel").pack(
+                    anchor="w", pady=(0, p(6)))
+            frame = tk.Frame(body, bg=LOG_BG, highlightthickness=1,
+                             highlightbackground=SMALL_BUTTON_LINE)
+            frame.pack(fill="both", expand=True)
+            text = tk.Text(frame, width=68, height=min(self.NOTES_LINES, notes.count("\n") + 2),
+                           wrap="word", bg=LOG_BG, fg=LOG_FG, relief="flat", borderwidth=0,
+                           font=(UI_FONT, 10), padx=p(12), pady=p(10), cursor="arrow",
+                           highlightthickness=0, spacing1=p(1), spacing3=p(3))
+            bar = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+            text.configure(yscrollcommand=bar.set)
+            text.pack(side="left", fill="both", expand=True)
+            if notes.count("\n") + 2 > self.NOTES_LINES:
+                bar.pack(side="right", fill="y")
+            self._fill_notes(text, notes)
+            text.configure(state="disabled")
+
+        link = tk.Label(body, text=self.url, bg=PAGE_BG, fg="#6cb6ff", cursor="hand2",
+                        font=(UI_FONT, 9, "underline"), anchor="w", justify="left",
+                        wraplength=p(560), takefocus=True)
+        link.pack(anchor="w", pady=(p(14), 0))
+        link.bind("<Button-1>", lambda e: self._open())
+        link.bind("<Return>", lambda e: self._open())
+
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(p(18), 0))
+        ttk.Button(buttons, text="Later", command=self.destroy).pack(side="right")
+        primary = ttk.Button(buttons, text="Open download page", style="Accent.TButton",
+                             command=self._open)
+        primary.pack(side="right", padx=(0, p(8)))
+        self.bind("<Return>", lambda e: self._open())
+
+        self.present()
+        primary.focus_set()
+        if hidden_parent:
+            # present() centres on the main window, which isn't on screen.
+            self.update_idletasks()
+            x = (self.winfo_screenwidth() - self.winfo_width()) // 2
+            y = (self.winfo_screenheight() - self.winfo_height()) // 3
+            self.geometry(f"+{x}+{y}")
+
+    def _fill_notes(self, text, notes):
+        """Release notes are Markdown: show headings, bullets and bold without the marks."""
+        text.tag_configure("h", font=(UI_STRONG_FONT, 11), foreground="#ffffff",
+                           spacing1=self._p(8))
+        text.tag_configure("b", font=(UI_STRONG_FONT, 10))
+        text.tag_configure("code", font=(MONO_FONT, 9), foreground="#e8e6e3")
+        for raw in notes.replace("\r\n", "\n").split("\n"):
+            line = raw.rstrip()
+            heading = re.match(r"^#{1,6}\s+(.*)$", line)
+            if heading:
+                text.insert("end", heading.group(1) + "\n", "h")
+                continue
+            bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+            if bullet:
+                text.insert("end", "  " * (len(bullet.group(1)) // 2) + "\u2022  ")
+                line = bullet.group(2)
+            # **bold** and `code`, everything else as typed
+            for part in re.split(r"(\*\*[^*]+\*\*|`[^`]+`)", line):
+                if part.startswith("**") and part.endswith("**") and len(part) > 4:
+                    text.insert("end", part[2:-2], "b")
+                elif part.startswith("`") and part.endswith("`") and len(part) > 2:
+                    text.insert("end", part[1:-1], "code")
+                else:
+                    text.insert("end", re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", part))
+            text.insert("end", "\n")
+
+    def _open(self):
+        update.open_download_page(self.url, self.ui.service_manager.settings)
+        self.destroy()
+
+
 class ConfirmDialog(ModalDialog):
     """A yes/no question that doesn't block the caller, unlike messagebox.
 
@@ -3028,7 +3750,7 @@ class ConfirmDialog(ModalDialog):
     way (Escape, the title-bar X, or the caller giving up and calling close()) means No.
     Kept on top until answered, since the request didn't come from a click in this window."""
 
-    def __init__(self, ui, title, question, detail, confirm, on_answer):
+    def __init__(self, ui, title, question, detail, confirm, on_answer, cancel="Keep"):
         super().__init__(ui, title)
         self.on_answer = on_answer
         self.answered = False
@@ -3047,7 +3769,7 @@ class ConfirmDialog(ModalDialog):
         buttons = ttk.Frame(body)
         buttons.pack(fill="x", pady=(self._p(18), 0))
         # The safe answer is the default: Enter keeps the service, a deliberate click removes.
-        keep = ttk.Button(buttons, text="Keep", style="Accent.TButton",
+        keep = ttk.Button(buttons, text=cancel, style="Accent.TButton",
                           command=lambda: self._answer(False))
         keep.pack(side="right")
         ttk.Button(buttons, text=confirm, command=lambda: self._answer(True)).pack(
@@ -3353,7 +4075,7 @@ class ServiceDialog(ModalDialog):
             info["autostart"] = bool(self.flags["autostart"].get())
 
         return config_manager.validate_service(name, info, sm.services, sm.app_id_list,
-                                               self.original_name)
+                                               self.original_name, sm.temporary_app_ids())
 
     def _redis_block(self):
         host = self.vars["redis_host"].get().strip()
@@ -3371,8 +4093,8 @@ class ServiceDialog(ModalDialog):
 class AppDialog(ModalDialog):
     """Add or edit a project: its rail tile, its ${tokens} and its optional build page."""
 
-    ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-    COLOR_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
+    ID_PATTERN = config_manager.APP_ID_PATTERN
+    COLOR_PATTERN = config_manager.APP_COLOR_PATTERN
 
     def __init__(self, ui, app_id=None):
         super().__init__(ui, "Edit project" if app_id else "Add project")
@@ -3548,28 +4270,17 @@ class AppDialog(ModalDialog):
         self.destroy()
 
     def _collect(self):
+        """Read the form into a definition; config_manager.validate_app checks it, the same
+        rules the control API applies."""
         sm = self.ui.service_manager
-        app_id = self.vars["id"].get().strip().lower()
-        if not self.ID_PATTERN.match(app_id):
-            raise ValueError("The id must be lower-case letters, digits, - or _, "
-                             "starting with a letter or digit.")
-        if self.app_id is None and app_id in sm.app_by_id:
-            raise ValueError(f"A project with the id '{app_id}' already exists.")
-
-        name = self.vars["name"].get().strip()
-        if not name:
-            raise ValueError("Give the project a name.")
-
-        colour = self.vars["color"].get().strip()
-        if not self.COLOR_PATTERN.match(colour):
-            raise ValueError("The colour must be a hex value like #4c9aff.")
-
         app = {
-            "id": app_id,
-            "name": name,
-            "short": (self.vars["short"].get().strip() or app_id[:3]).upper(),
-            "color": colour,
+            "id": self.vars["id"].get(),
+            "name": self.vars["name"].get(),
+            "short": self.vars["short"].get(),
+            "color": self.vars["color"].get().strip() or "-",  # the form always has one
         }
+        if self.original.get("temporary"):
+            app["temporary"] = True
 
         for _, key_var, value_var in self.token_rows:
             key = key_var.get().strip()
@@ -3577,18 +4288,15 @@ class AppDialog(ModalDialog):
                 continue
             if key in APP_RESERVED_KEYS:
                 raise ValueError(f"'{key}' is a built-in field and can't be used as a token.")
-            app[key] = value_var.get().strip()
+            app[key] = value_var.get()
 
         if self.build_enabled.get():
-            path = self.vars["build_path"].get().strip()
-            if not path:
+            if not self.vars["build_path"].get().strip():
                 raise ValueError("Enter the project path for the build page, "
                                  "or untick the build option.")
-            app["build"] = {
-                "label": self.vars["build_label"].get().strip() or "Build",
-                "path": path,
-                "command": self.vars["build_command"].get().strip() or "npm run build",
-            }
+            app["build"] = {"label": self.vars["build_label"].get(),
+                            "path": self.vars["build_path"].get(),
+                            "command": self.vars["build_command"].get()}
 
         # Keep anything on the original definition this form doesn't cover (a nested block
         # someone added by hand), rather than dropping it on save.
@@ -3596,4 +4304,4 @@ class AppDialog(ModalDialog):
             if key not in app and key not in APP_RESERVED_KEYS and not isinstance(value, str):
                 app[key] = value
 
-        return app
+        return config_manager.validate_app(app, sm.app_by_id, self.app_id)

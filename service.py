@@ -8,7 +8,9 @@ import threading
 import requests
 import urllib3
 import config_manager as config
-from winapi import list_processes, service_status, service_binary_path
+from vault import Vault, VaultError
+from winapi import (list_processes, service_status, service_binary_path, port_listeners,
+                    process_tree)
 
 # Cron services poll local *.test URLs over self-signed TLS; silence the warning spam.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -72,6 +74,7 @@ class ServiceManager:
         self.apps = data["apps"]
         self.services = data["services"]
         self.settings = config.load_settings()
+        self.vault = Vault(config.config_dir())  # secrets for ${vault:name} tokens
 
         self.app_id_list = [a["id"] for a in self.apps]
         self.app_by_id = {a["id"]: a for a in self.apps}
@@ -86,6 +89,7 @@ class ServiceManager:
         self.winservice_status = {}  # name -> state string for "winservice"-type entries
         self.winservice_pids = {}    # name -> pid of a running Windows service
         self.log_tails = {}       # name -> threading.Event that stops its tail thread
+        self.waiting_for_deps = set()  # queued by a dependency chain, not started yet
         self._start_winservice_poller()  # keep OS-service status dots current in the background
 
     # ------------------------------------------------------------ app helpers
@@ -126,6 +130,26 @@ class ServiceManager:
         scope.update({k: v for k, v in app.items() if isinstance(v, str)})
         return scope
 
+    def secret_scope(self, name):
+        """The project whose secrets a service's ${vault:...} tokens look in first."""
+        ids = self.apps_of(name)
+        return ids[0] if ids else None
+
+    def with_secrets(self, name, value):
+        """Fill in ${vault:...} tokens, for launching only (never for display)."""
+        return self.vault.inject(value, self.secret_scope(name))
+
+    def secret_users(self):
+        """{vault entry id: [services whose ${vault:...} tokens resolve to it]}."""
+        used = {}
+        for name, info in self.services.items():
+            scope = self.secret_scope(name)
+            for _kind, secret, _field in set(Vault.refs(info)):
+                entry = self.vault.find(secret, scope)
+                if entry is not None and name not in used.setdefault(entry["id"], []):
+                    used[entry["id"]].append(name)
+        return used
+
     def resolve(self, name, key, default=None):
         """Read a service field with its ${...} tokens expanded."""
         value = self.services.get(name, {}).get(key, default)
@@ -139,6 +163,103 @@ class ServiceManager:
 
     def is_logview(self, name):
         return self.services.get(name, {}).get("type") == "logview"
+
+    # Temporary services and projects (spun up through the control API, e.g. by Claude Code)
+    # live only in memory: save() leaves them out of services.json, so they're gone the next
+    # time the app starts, and their processes stop on exit like every other.
+
+    def is_temporary(self, name):
+        return bool(self.services.get(name, {}).get("temporary"))
+
+    def app_is_temporary(self, app_id):
+        return bool(self.app_by_id.get(app_id, {}).get("temporary"))
+
+    def temporary_app_ids(self):
+        return [a["id"] for a in self.apps if a.get("temporary")]
+
+    def permanent_app_ids(self):
+        return [a["id"] for a in self.apps if not a.get("temporary")]
+
+    # ---------------------------------------------------------- dependencies
+
+    def dependencies(self, name):
+        """The services `name` needs started first (that still exist)."""
+        deps = self.services.get(name, {}).get("depends_on") or []
+        return [d for d in deps if d in self.services and d != name]
+
+    def start_order(self, names):
+        """`names` plus everything they depend on, dependencies first. Config order is kept
+        where nothing forces otherwise; a cycle (only possible by hand-editing) is broken
+        rather than looping."""
+        order, visiting, done = [], set(), set()
+
+        def visit(n):
+            if n in done or n in visiting:
+                return
+            visiting.add(n)
+            for d in self.dependencies(n):
+                visit(d)
+            visiting.discard(n)
+            done.add(n)
+            order.append(n)
+
+        for n in names:
+            visit(n)
+        return order
+
+    def dependents(self, name):
+        return [n for n in self.services if name in (self.services[n].get("depends_on") or [])]
+
+    def _rewrite_dependency(self, old, new):
+        """Point every depends_on at `old` to `new` (None drops it)."""
+        for info in self.services.values():
+            deps = info.get("depends_on")
+            if isinstance(deps, list) and old in deps:
+                info["depends_on"] = [new if d == old else d for d in deps if new or d != old]
+                if not info["depends_on"]:
+                    info.pop("depends_on")
+
+    # ----------------------------------------------------------------- ports
+
+    def managed_pids(self):
+        """{pid: service} for the processes this app runs (child processes and tasks, and
+        Windows services' own processes)."""
+        pids = {}
+        for name, proc in self.processes.items():
+            if isinstance(proc, subprocess.Popen) and proc.poll() is None:
+                pids[proc.pid] = name
+        for name, proc in self.task_procs.items():
+            if proc is not None and proc.poll() is None:
+                pids[proc.pid] = name
+        for name, pid in self.winservice_pids.items():
+            if pid:
+                pids[pid] = name
+        return pids
+
+    def port_holders(self, port, tree=None):
+        """Who listens on a TCP port: [{pid, image, service}] where `service` is the managed
+        service whose process (or a child of it, e.g. runserver's reloader) holds it."""
+        pids = port_listeners(port)
+        if not pids:
+            return []
+        tree = tree if tree is not None else process_tree()
+        managed = self.managed_pids()
+        out = []
+        for pid in pids:
+            owner, cursor, hops = None, pid, 0
+            while cursor and hops < 16:
+                if cursor in managed:
+                    owner = managed[cursor]
+                    break
+                cursor = tree.get(cursor, (0, ""))[0]
+                hops += 1
+            out.append({"pid": pid, "image": tree.get(pid, (0, "?"))[1], "service": owner})
+        return out
+
+    def describe_holders(self, holders):
+        return ", ".join(f"{h['image']} (PID {h['pid']}"
+                         + (f", service '{h['service']}')" if h["service"] else ", not started here)")
+                         for h in holders)
 
     def includes_in_start_all(self, name, app_id):
         """`include_in_start_all` is a bool, or a per-app dict for shared services."""
@@ -180,6 +301,7 @@ class ServiceManager:
         renamed service to the end of the file, and the sidebar follows config order."""
         if new_name != old_name:
             self.retire_service(old_name)  # its old process/tail/state is keyed by name
+            self._rewrite_dependency(old_name, new_name)
         if new_name == old_name:
             self.services[old_name] = info
         else:
@@ -200,6 +322,7 @@ class ServiceManager:
         """Delete a service definition, stopping anything it still has running."""
         self.retire_service(name)
         self.services.pop(name, None)
+        self._rewrite_dependency(name, None)
 
     def retire_service(self, name):
         """Stop and forget everything keyed by this service name, leaving the definition.
@@ -292,11 +415,30 @@ class ServiceManager:
                               else [info.get("app")])]
 
     def remove_app(self, app_id):
+        """Remove a project, and the secrets that belonged to it. Returns their names."""
         self.apps[:] = [a for a in self.apps if a["id"] != app_id]
         self._reindex_apps()
+        return self.vault.drop_scope(app_id)
 
     def save(self):
-        config.save_config(self.apps, self.services, self.paths)
+        """Write services.json, without the temporary services and projects."""
+        temporary = set(self.temporary_app_ids())
+        apps = [a for a in self.apps if a["id"] not in temporary]
+        services = {}
+        for name, info in self.services.items():
+            if info.get("temporary"):
+                continue
+            start_all = info.get("include_in_start_all")
+            if isinstance(start_all, dict) and temporary.intersection(start_all):
+                info = {**info, "include_in_start_all": {
+                    a: v for a, v in start_all.items() if a not in temporary}}
+            deps = info.get("depends_on")
+            if isinstance(deps, list) and any(self.is_temporary(d) for d in deps):
+                info = {**info, "depends_on": [d for d in deps if not self.is_temporary(d)]}
+                if not info["depends_on"]:
+                    info.pop("depends_on")
+            services[name] = info
+        config.save_config(apps, services, self.paths)
 
     def save_settings(self):
         config.save_settings(self.settings)
@@ -309,17 +451,32 @@ class ServiceManager:
         say how it should be stopped."""
         data = config.load_config()
 
-        for name in [n for n in self.services if n not in data["services"]]:
+        # Temporary entries were never in the file, so carry them over, unless the file now
+        # has something by the same name or a temporary service lost all its projects.
+        new_app_ids = {a.get("id") for a in data["apps"]}
+        keep_apps = [a for a in self.apps if a.get("temporary") and a["id"] not in new_app_ids]
+        known_ids = new_app_ids | {a["id"] for a in keep_apps}
+        keep_services = {}
+        for name, info in self.services.items():
+            refs = info.get("app")
+            refs = refs if isinstance(refs, list) else [refs]
+            if (info.get("temporary") and name not in data["services"]
+                    and any(r in known_ids for r in refs)):
+                keep_services[name] = info
+
+        for name in [n for n in self.services
+                     if n not in data["services"] and n not in keep_services]:
             self.retire_service(name)
         for name in list(self.log_tails):
             self.stop_log_tail(name)  # restarted by the UI against the new definitions
 
         self.paths.clear()
         self.paths.update(data["paths"])
-        self.apps[:] = data["apps"]
+        self.apps[:] = data["apps"] + keep_apps
         self._reindex_apps()
         self.services.clear()
         self.services.update(data["services"])
+        self.services.update(keep_services)
         self.settings.clear()
         self.settings.update(config.load_settings())
 
@@ -358,13 +515,17 @@ class ServiceManager:
 
             service_info["dir"] = directory
             scope = self.scope_for(service_name)
+            try:
+                command = self.with_secrets(
+                    service_name, config.expand_tokens(service_info["command"], scope))
+                directory = self.with_secrets(service_name, config.expand_tokens(directory, scope))
+            except VaultError as e:
+                append_output(service_name, f"Not started: {e}")
+                return
             self.starting.add(service_name)
             threading.Thread(
                 target=self.run_service,
-                args=(service_name,
-                      config.expand_tokens(service_info["command"], scope),
-                      config.expand_tokens(directory, scope),
-                      append_output),
+                args=(service_name, command, directory, append_output),
                 daemon=True,
             ).start()
 
@@ -383,6 +544,11 @@ class ServiceManager:
                 return
             service_info["url"] = url
             service_info["interval"] = interval
+            try:
+                url = self.with_secrets(service_name, url)
+            except VaultError as e:
+                append_output(service_name, f"Not started: {e}")
+                return
             self.stop_flags[service_name] = threading.Event()
             threading.Thread(
                 target=self.run_cron_service,
@@ -402,6 +568,7 @@ class ServiceManager:
             # fall back to PATH (e.g. php, java, ngrok). shutil.which adds .exe automatically.
             resolved = self._resolve_command(command, service_dir)
             self._kill_stray_copies(service_name, resolved, append_output)
+            self._warn_port_taken(service_name, append_output)
 
             # Launch in the service's own directory via cwd= rather than os.chdir(),
             # which changes the working directory for the entire process and races with
@@ -412,7 +579,7 @@ class ServiceManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 creationflags=CREATE_NO_WINDOW,
-                env=self._child_env(),
+                env=self._child_env(service_name),
                 text=True,
                 bufsize=1,
             )
@@ -472,12 +639,36 @@ class ServiceManager:
             full_path = shutil.which(exe)  # search PATH
         return [full_path] + list(command[1:]) if full_path else list(command)
 
-    def _child_env(self):
+    def _child_env(self, name=None):
         """Unbuffered child output, so Python-based services and tasks (Django) stream
-        their output live instead of arriving in one lump when the pipe closes."""
+        their output live instead of arriving in one lump when the pipe closes. Then the
+        service's own `env`, with ${tokens} expanded (a null value unsets a variable)."""
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        extra = self.services.get(name, {}).get("env") if name else None
+        if isinstance(extra, dict):
+            scope = self.scope_for(name)
+            for key, value in extra.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = str(self.with_secrets(
+                        name, config.expand_tokens(str(value), scope)))
         return env
+
+    def _warn_port_taken(self, name, append_output):
+        """Say who holds the service's port, if anyone does, before it fails to bind."""
+        port = self.services.get(name, {}).get("port")
+        if not port:
+            return
+        try:
+            holders = self.port_holders(port)
+        except Exception:
+            return
+        if holders:
+            append_output(name, f"Warning: port {port} is already in use by "
+                                f"{self.describe_holders(holders)}. This service will probably "
+                                f"fail to bind it.")
 
     def run_cron_service(self, service_name, url, interval, append_output):
         """Starts a cron-like service that polls a URL at regular intervals."""
@@ -513,21 +704,37 @@ class ServiceManager:
             return
 
         scope = self.scope_for(name)
-        command = config.expand_tokens(self.services[name].get("command", []), scope)
-        cwd = config.expand_tokens(self.services[name].get("dir", ""), scope)
+        try:
+            command = self.with_secrets(
+                name, config.expand_tokens(self.services[name].get("command", []), scope))
+            cwd = self.with_secrets(name, config.expand_tokens(self.services[name].get("dir", ""), scope))
+        except VaultError as e:
+            append_output(name, f"Not run: {e}")
+            self.task_exit_codes[name] = -1
+            if on_done:
+                on_done(-1)
+            return
         interactive = self.services[name].get("interactive", False)
 
         if not command:
             append_output(name, "No command configured for this task.")
+            self.task_exit_codes[name] = -1
+            if on_done:
+                on_done(-1)
             return
         if cwd and not os.path.isdir(cwd):
             append_output(name, f"Working directory not found: {cwd}")
+            self.task_exit_codes[name] = -1
             if on_done:
                 on_done(-1)
             return
 
+        # Cleared before the thread starts, so anyone waiting for this run's exit code can't
+        # mistake the previous run's for it.
+        self.task_exit_codes.pop(name, None)
+        self.starting.add(name)
+
         def worker():
-            self.task_exit_codes.pop(name, None)
             try:
                 resolved = self._resolve_command(command, cwd)
                 append_output(name, f"$ {' '.join(resolved)}")
@@ -538,11 +745,12 @@ class ServiceManager:
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
                     creationflags=CREATE_NO_WINDOW,
-                    env=self._child_env(),
+                    env=self._child_env(name),
                     text=True,
                     bufsize=0 if interactive else 1,
                 )
                 self.task_procs[name] = process
+                self.starting.discard(name)
                 self._stream_task_output(process.stdout, lambda line: append_output(name, line))
                 code = process.wait()
                 self.task_exit_codes[name] = code
@@ -551,14 +759,17 @@ class ServiceManager:
                     on_done(code)
             except FileNotFoundError:
                 append_output(name, f"Error: '{command[0]}' was not found in '{cwd or 'PATH'}' or on PATH.")
+                self.task_exit_codes[name] = -1
                 if on_done:
                     on_done(-1)
             except Exception as e:
                 append_output(name, f"Error running task: {e}")
+                self.task_exit_codes[name] = -1
                 if on_done:
                     on_done(-1)
             finally:
                 self.task_procs[name] = None
+                self.starting.discard(name)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -703,6 +914,7 @@ class ServiceManager:
         for name in list(self.task_procs):
             if self.task_running(name):
                 self.stop_task(name, lambda n, m: None)
+        self.vault.cleanup_files()  # key files written for ${vault_file:...}
 
     def restart_service(self, service_name, service_tabs, append_output, save_config):
         """Restarts the service by stopping it and starting it again."""
