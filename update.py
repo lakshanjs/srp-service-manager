@@ -13,7 +13,7 @@ except ImportError:
 
 # Bump this with every build that gets deployed, or a newer release can't be recognised
 # as newer. It's also what the About card shows.
-CURRENT_VERSION = "1.4"
+CURRENT_VERSION = "2.0"
 
 # The repository releases are published to. This fork was copied out of SRP Service
 # Manager and publishes alongside it rather than under a repo of its own. Overridable
@@ -195,7 +195,7 @@ def is_new_version(latest_version):
 
 # ------------------------------------------------------------ launch check
 
-def check_for_updates(root=None, settings=None, log=None):
+def check_for_updates(root=None, settings=None, log=None, on_update=None):
     """Background launch check. Speaks up only for a real update.
 
     A failure here is never a dialog: at launch the user asked to start their services, not
@@ -206,11 +206,12 @@ def check_for_updates(root=None, settings=None, log=None):
         result = check(settings)
 
         if result.has_update:
+            show = on_update or (lambda r: show_update_alert(r.version, r.notes, r.url))
             if root is not None:
                 # Tkinter is not thread-safe: show the dialog on the main thread.
-                root.after(0, lambda: show_update_alert(result.version, result.notes, result.url))
+                root.after(0, lambda: show(result))
             else:
-                show_update_alert(result.version, result.notes, result.url)
+                show(result)
         elif result.is_failure and log is not None:
             log(f"Update check: {describe(result)}")
 
@@ -229,11 +230,21 @@ def describe(result):
 
 
 def show_update_alert(latest_version, release_notes, download_url):
-    """Displays an update alert to the user."""
-    message = (f"A new version {latest_version} is available!\n\n"
-               f"Release notes:\n{release_notes}\n\n"
-               f"Download the update: {download_url}")
-    messagebox.showinfo("Update Available", message)
+    """Fallback without the app window: a short question, never the whole release notes
+    (they made the message box taller than the screen). Yes opens the download page."""
+    if messagebox.askyesno("Update available",
+                           f"Version {latest_version} is available (you have "
+                           f"{CURRENT_VERSION}).\n\nOpen the download page?"):
+        open_download_page(download_url)
+
+
+def releases_page(settings=None):
+    return f"https://github.com/{update_settings(settings)['repo']}/releases/latest"
+
+
+def open_download_page(url, settings=None):
+    import webbrowser
+    webbrowser.open(url or releases_page(settings))
 
 
 def show_message(message):
